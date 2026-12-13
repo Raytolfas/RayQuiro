@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Raytolfas/Assets/refs/heads/main/RayQuiro/banner.svg" alt="RayQuiro" />
+  <img src="https://raw.githubusercontent.com/Raytolfas/Assets/refs/heads/main/RayQuiro/banner.svg" alt="RayQuiro" width="500" />
 </p>
 
 <p align="center">
