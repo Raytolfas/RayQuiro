@@ -765,6 +765,49 @@ class LSPServer {
         std::vector<std::pair<std::string, std::string>> globals = {
             {"print", "print(val) -> null"},
             {"println", "println(val) -> null"},
+            {"write", "write(val) -> null"},
+            {"eprint", "eprint(val) -> null"},
+            {"input", "input([prompt]) -> string"},
+            {"stdin_read", "stdin_read() -> string"},
+            {"keys", "keys(obj) -> array"},
+            {"values", "values(obj) -> array"},
+            {"entries", "entries(obj) -> array"},
+            {"has_key", "has_key(obj, key) -> bool"},
+            {"delete_key", "delete_key(obj, key) -> obj"},
+            {"merge", "merge(obj1, obj2) -> obj"},
+            {"sort", "sort(arr) -> array"},
+            {"reverse", "reverse(arr_or_str) -> value"},
+            {"index_of", "index_of(target, val) -> number"},
+            {"shift", "shift(arr) -> value"},
+            {"unshift", "unshift(arr, val) -> array"},
+            {"unique", "unique(arr) -> array"},
+            {"flat", "flat(arr) -> array"},
+            {"zip", "zip(arr1, arr2) -> array"},
+            {"enumerate", "enumerate(arr) -> array"},
+            {"sum", "sum(arr) -> number"},
+            {"chars", "chars(str) -> array"},
+            {"mutex.create", "mutex.create() -> Mutex"},
+            {"mutex.lock", "mutex.lock(mtx) -> bool"},
+            {"mutex.unlock", "mutex.unlock(mtx) -> bool"},
+            {"map", "map(arr, fn) -> array"},
+            {"filter", "filter(arr, fn) -> array"},
+            {"reduce", "reduce(arr, fn, [init]) -> value"},
+            {"find", "find(arr, fn) -> value"},
+            {"every", "every(arr, fn) -> bool"},
+            {"some", "some(arr, fn) -> bool"},
+            {"parse_int", "parse_int(str, [base]) -> number|null"},
+            {"parse_float", "parse_float(str) -> number|null"},
+            {"pad_start", "pad_start(str, len, [pad]) -> string"},
+            {"pad_end", "pad_end(str, len, [pad]) -> string"},
+            {"trim_start", "trim_start(str) -> string"},
+            {"trim_end", "trim_end(str) -> string"},
+            {"last_index_of", "last_index_of(str, sub) -> number"},
+            {"to_fixed", "to_fixed(num, [digits]) -> string"},
+            {"sign", "sign(x) -> number"},
+            {"trunc", "trunc(x) -> number"},
+            {"cbrt", "cbrt(x) -> number"},
+            {"is_nan", "is_nan(x) -> bool"},
+            {"is_inf", "is_inf(x) -> bool"},
             {"@embed_file", "@embed_file(path) -> Buffer"},
             {"@embed_bytes", "@embed_bytes(path) -> Buffer"},
             {"@embed_str", "@embed_str(path) -> string"},
@@ -965,7 +1008,7 @@ public:
 
                 dap::json serverInfo;
                 serverInfo["name"] = "rayquiro-lsp";
-                serverInfo["version"] = "1.4.0";
+                serverInfo["version"] = "1.5.0";
                 result["serverInfo"] = serverInfo;
 
                 sendResponse(id, result);

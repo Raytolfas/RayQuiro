@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -22,6 +23,8 @@
 #include <queue>
 #include <atomic>
 #include <unordered_map>
+#include <unordered_set>
+#include <iomanip>
 #include <vector>
 #include <cstring>
 #include <cstdint>
@@ -54,6 +57,10 @@ public:
     VMValue run(const BytecodeProgram& program) {
         globals_.clear();
         globals_["pi"] = VMValue(3.14159265358979323846);
+        globals_["math.pi"] = VMValue(3.14159265358979323846);
+        globals_["math.e"] = VMValue(2.71828182845904523536);
+        globals_["math.inf"] = VMValue(std::numeric_limits<double>::infinity());
+        globals_["math.nan"] = VMValue(std::numeric_limits<double>::quiet_NaN());
         stack_.clear();
         return execute(program, program.entry, {});
     }
@@ -61,6 +68,10 @@ public:
     VMValue runPreservingState(const BytecodeProgram& program) {
         if (globals_.find("pi") == globals_.end()) {
             globals_["pi"] = VMValue(3.14159265358979323846);
+            globals_["math.pi"] = VMValue(3.14159265358979323846);
+            globals_["math.e"] = VMValue(2.71828182845904523536);
+            globals_["math.inf"] = VMValue(std::numeric_limits<double>::infinity());
+            globals_["math.nan"] = VMValue(std::numeric_limits<double>::quiet_NaN());
         }
         stack_.clear();
         return execute(program, program.entry, {});
@@ -631,6 +642,16 @@ private:
             case OpCode::Multiply: numeric([](double a, double b) { return a * b; }); break;
             case OpCode::Divide: numeric([](double a, double b) { return a / b; }); break;
             case OpCode::Modulo: numeric([](double a, double b) { return std::fmod(a, b); }); break;
+            case OpCode::BitAnd: numeric([](double a, double b) { return static_cast<double>(static_cast<int64_t>(a) & static_cast<int64_t>(b)); }); break;
+            case OpCode::BitOr: numeric([](double a, double b) { return static_cast<double>(static_cast<int64_t>(a) | static_cast<int64_t>(b)); }); break;
+            case OpCode::BitXor: numeric([](double a, double b) { return static_cast<double>(static_cast<int64_t>(a) ^ static_cast<int64_t>(b)); }); break;
+            case OpCode::Shl: numeric([](double a, double b) { return static_cast<double>(static_cast<int64_t>(a) << static_cast<int64_t>(b)); }); break;
+            case OpCode::Shr: numeric([](double a, double b) { return static_cast<double>(static_cast<int64_t>(a) >> static_cast<int64_t>(b)); }); break;
+            case OpCode::BitNot: {
+                VMValue value = pop();
+                stack_.push_back(VMValue(static_cast<double>(~static_cast<int64_t>(toNumber(value)))));
+                break;
+            }
             case OpCode::Negate: {
                 VMValue value = pop();
                 stack_.push_back(VMValue(-toNumber(value)));
@@ -804,6 +825,10 @@ private:
     static inline std::unordered_map<int64_t, std::shared_ptr<VMRawBuffer>> vmBufferRegistry_;
     static inline std::mutex vmBufferRegistryMutex_;
     static inline std::atomic<int64_t> vmBufferCounter_{0};
+
+    static inline std::unordered_map<int64_t, std::shared_ptr<std::mutex>> vmMutexRegistry_;
+    static inline std::mutex vmMutexRegistryLock_;
+    static inline std::atomic<int64_t> vmMutexCounter_{0};
 
     static std::shared_ptr<VMRawBuffer> getVMBuffer(int64_t id) {
         std::lock_guard<std::mutex> lock(vmBufferRegistryMutex_);
@@ -1628,13 +1653,47 @@ public:
             }
             return VMValue(res);
         }
-        if (name == "print") {
+        if (name == "print" || name == "println") {
             for (size_t i = 0; i < args.size(); ++i) {
                 if (i) std::cout << " ";
                 std::cout << toString(args[i]);
             }
             std::cout << std::endl;
             return VMValue();
+        }
+        if (name == "write" || name == "io.write") {
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (i) std::cout << " ";
+                std::cout << toString(args[i]);
+            }
+            std::cout << std::flush;
+            return VMValue();
+        }
+        if (name == "eprint" || name == "eprintln") {
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (i) std::cerr << " ";
+                std::cerr << toString(args[i]);
+            }
+            std::cerr << std::endl;
+            return VMValue();
+        }
+        if (name == "input" || name == "io.read_line" || name == "readline") {
+            if (!args.empty()) {
+                std::cout << toString(args[0]) << std::flush;
+            }
+            std::string line;
+            if (!std::getline(std::cin, line)) {
+                return VMValue(std::string(""));
+            }
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            return VMValue(line);
+        }
+        if (name == "stdin_read" || name == "io.read_all") {
+            std::ostringstream ss;
+            ss << std::cin.rdbuf();
+            return VMValue(ss.str());
         }
         if (name == "str") return VMValue(args.empty() ? "" : toString(args[0]));
         if (name == "num") return VMValue(args.empty() ? 0.0 : toNumber(args[0]));
@@ -1684,6 +1743,309 @@ public:
             if (values.empty()) return VMValue();
             return values.back();
         }
+        if (name == "keys") {
+            VMValue::Array res;
+            if (!args.empty() && std::holds_alternative<VMValue::Object>(args[0].data)) {
+                for (const auto& kv : std::get<VMValue::Object>(args[0].data)) {
+                    res.push_back(VMValue(kv.first));
+                }
+            }
+            return VMValue(res);
+        }
+        if (name == "values") {
+            VMValue::Array res;
+            if (!args.empty() && std::holds_alternative<VMValue::Object>(args[0].data)) {
+                for (const auto& kv : std::get<VMValue::Object>(args[0].data)) {
+                    res.push_back(kv.second);
+                }
+            }
+            return VMValue(res);
+        }
+        if (name == "entries") {
+            VMValue::Array res;
+            if (!args.empty() && std::holds_alternative<VMValue::Object>(args[0].data)) {
+                for (const auto& kv : std::get<VMValue::Object>(args[0].data)) {
+                    VMValue::Array pair;
+                    pair.push_back(VMValue(kv.first));
+                    pair.push_back(kv.second);
+                    res.push_back(VMValue(pair));
+                }
+            }
+            return VMValue(res);
+        }
+        if (name == "has_key") {
+            if (args.size() < 2 || !std::holds_alternative<VMValue::Object>(args[0].data)) return VMValue(false);
+            const auto& obj = std::get<VMValue::Object>(args[0].data);
+            return VMValue(obj.find(toString(args[1])) != obj.end());
+        }
+        if (name == "delete_key") {
+            if (args.size() < 2 || !std::holds_alternative<VMValue::Object>(args[0].data)) return VMValue(args.empty() ? VMValue() : args[0]);
+            VMValue::Object obj = std::get<VMValue::Object>(args[0].data);
+            obj.erase(toString(args[1]));
+            return VMValue(obj);
+        }
+        if (name == "merge") {
+            VMValue::Object res;
+            if (!args.empty() && std::holds_alternative<VMValue::Object>(args[0].data)) {
+                res = std::get<VMValue::Object>(args[0].data);
+            }
+            if (args.size() >= 2 && std::holds_alternative<VMValue::Object>(args[1].data)) {
+                for (const auto& kv : std::get<VMValue::Object>(args[1].data)) {
+                    res[kv.first] = kv.second;
+                }
+            }
+            return VMValue(res);
+        }
+        if (name == "sort") {
+            if (args.empty() || !std::holds_alternative<VMValue::Array>(args[0].data)) return VMValue(VMValue::Array{});
+            VMValue::Array arr = std::get<VMValue::Array>(args[0].data);
+            std::sort(arr.begin(), arr.end(), [](const VMValue& a, const VMValue& b) {
+                if (std::holds_alternative<double>(a.data) && std::holds_alternative<double>(b.data)) {
+                    return std::get<double>(a.data) < std::get<double>(b.data);
+                }
+                return toString(a) < toString(b);
+            });
+            return VMValue(arr);
+        }
+        if (name == "reverse") {
+            if (args.empty()) return VMValue();
+            if (std::holds_alternative<VMValue::Array>(args[0].data)) {
+                VMValue::Array arr = std::get<VMValue::Array>(args[0].data);
+                std::reverse(arr.begin(), arr.end());
+                return VMValue(arr);
+            }
+            if (std::holds_alternative<std::string>(args[0].data)) {
+                std::string s = std::get<std::string>(args[0].data);
+                std::reverse(s.begin(), s.end());
+                return VMValue(s);
+            }
+            return args[0];
+        }
+        if (name == "index_of") {
+            if (args.size() < 2) return VMValue(-1.0);
+            if (std::holds_alternative<VMValue::Array>(args[0].data)) {
+                const auto& arr = std::get<VMValue::Array>(args[0].data);
+                std::string target = toString(args[1]);
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (toString(arr[i]) == target) return VMValue(static_cast<double>(i));
+                }
+                return VMValue(-1.0);
+            }
+            if (std::holds_alternative<std::string>(args[0].data)) {
+                const auto& s = std::get<std::string>(args[0].data);
+                size_t p = s.find(toString(args[1]));
+                return VMValue(p == std::string::npos ? -1.0 : static_cast<double>(p));
+            }
+            return VMValue(-1.0);
+        }
+        if (name == "shift") {
+            if (args.empty() || !std::holds_alternative<VMValue::Array>(args[0].data)) return VMValue();
+            const auto& arr = std::get<VMValue::Array>(args[0].data);
+            return arr.empty() ? VMValue() : arr.front();
+        }
+        if (name == "unshift") {
+            if (args.size() < 2 || !std::holds_alternative<VMValue::Array>(args[0].data)) return VMValue(VMValue::Array{});
+            VMValue::Array arr = std::get<VMValue::Array>(args[0].data);
+            arr.insert(arr.begin(), args[1]);
+            return VMValue(arr);
+        }
+        if (name == "unique") {
+            if (args.empty() || !std::holds_alternative<VMValue::Array>(args[0].data)) return VMValue(VMValue::Array{});
+            const auto& arr = std::get<VMValue::Array>(args[0].data);
+            VMValue::Array res;
+            std::unordered_set<std::string> seen;
+            for (const auto& item : arr) {
+                std::string key = toString(item);
+                if (seen.insert(key).second) res.push_back(item);
+            }
+            return VMValue(res);
+        }
+        if (name == "flat") {
+            if (args.empty() || !std::holds_alternative<VMValue::Array>(args[0].data)) return VMValue(VMValue::Array{});
+            const auto& arr = std::get<VMValue::Array>(args[0].data);
+            VMValue::Array res;
+            for (const auto& item : arr) {
+                if (std::holds_alternative<VMValue::Array>(item.data)) {
+                    for (const auto& sub : std::get<VMValue::Array>(item.data)) res.push_back(sub);
+                } else {
+                    res.push_back(item);
+                }
+            }
+            return VMValue(res);
+        }
+        if (name == "zip") {
+            VMValue::Array res;
+            if (args.size() >= 2 && std::holds_alternative<VMValue::Array>(args[0].data) && std::holds_alternative<VMValue::Array>(args[1].data)) {
+                const auto& a = std::get<VMValue::Array>(args[0].data);
+                const auto& b = std::get<VMValue::Array>(args[1].data);
+                size_t n = std::min(a.size(), b.size());
+                for (size_t i = 0; i < n; ++i) {
+                    res.push_back(VMValue(VMValue::Array{a[i], b[i]}));
+                }
+            }
+            return VMValue(res);
+        }
+        if (name == "enumerate") {
+            VMValue::Array res;
+            if (!args.empty() && std::holds_alternative<VMValue::Array>(args[0].data)) {
+                const auto& arr = std::get<VMValue::Array>(args[0].data);
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    res.push_back(VMValue(VMValue::Array{VMValue(static_cast<double>(i)), arr[i]}));
+                }
+            }
+            return VMValue(res);
+        }
+        if (name == "sum") {
+            double total = 0.0;
+            if (!args.empty() && std::holds_alternative<VMValue::Array>(args[0].data)) {
+                for (const auto& item : std::get<VMValue::Array>(args[0].data)) {
+                    total += toNumber(item);
+                }
+            }
+            return VMValue(total);
+        }
+        if (name == "chars") {
+            VMValue::Array res;
+            if (!args.empty()) {
+                std::string s = toString(args[0]);
+                for (char ch : s) res.push_back(VMValue(std::string(1, ch)));
+            }
+            return VMValue(res);
+        }
+        if (name == "mutex.create") {
+            int64_t id = ++vmMutexCounter_;
+            {
+                std::lock_guard<std::mutex> lock(vmMutexRegistryLock_);
+                vmMutexRegistry_[id] = std::make_shared<std::mutex>();
+            }
+            VMValue::Object obj;
+            obj["__type__"] = VMValue(std::string("Mutex"));
+            obj["__mutex_id__"] = VMValue(static_cast<double>(id));
+            return VMValue(obj);
+        }
+        if (name == "mutex.lock") {
+            if (!args.empty() && std::holds_alternative<VMValue::Object>(args[0].data)) {
+                auto it = std::get<VMValue::Object>(args[0].data).find("__mutex_id__");
+                if (it != std::get<VMValue::Object>(args[0].data).end()) {
+                    std::shared_ptr<std::mutex> mtx;
+                    {
+                        std::lock_guard<std::mutex> lock(vmMutexRegistryLock_);
+                        auto mi = vmMutexRegistry_.find(static_cast<int64_t>(toNumber(it->second)));
+                        if (mi != vmMutexRegistry_.end()) mtx = mi->second;
+                    }
+                    if (mtx) { mtx->lock(); return VMValue(true); }
+                }
+            }
+            return VMValue(false);
+        }
+        if (name == "mutex.unlock") {
+            if (!args.empty() && std::holds_alternative<VMValue::Object>(args[0].data)) {
+                auto it = std::get<VMValue::Object>(args[0].data).find("__mutex_id__");
+                if (it != std::get<VMValue::Object>(args[0].data).end()) {
+                    std::shared_ptr<std::mutex> mtx;
+                    {
+                        std::lock_guard<std::mutex> lock(vmMutexRegistryLock_);
+                        auto mi = vmMutexRegistry_.find(static_cast<int64_t>(toNumber(it->second)));
+                        if (mi != vmMutexRegistry_.end()) mtx = mi->second;
+                    }
+                    if (mtx) { mtx->unlock(); return VMValue(true); }
+                }
+            }
+            return VMValue(false);
+        }
+        if (name == "parse_int") {
+            if (args.empty()) return VMValue();
+            std::string s = toString(args[0]);
+            int base = args.size() >= 2 ? static_cast<int>(toNumber(args[1])) : 10;
+            try {
+                size_t idx = 0;
+                long long val = std::stoll(s, &idx, base);
+                while (idx < s.size() && std::isspace(static_cast<unsigned char>(s[idx]))) ++idx;
+                if (idx != s.size()) return VMValue();
+                return VMValue(static_cast<double>(val));
+            } catch (...) {
+                return VMValue();
+            }
+        }
+        if (name == "parse_float") {
+            if (args.empty()) return VMValue();
+            std::string s = toString(args[0]);
+            try {
+                size_t idx = 0;
+                double val = std::stod(s, &idx);
+                while (idx < s.size() && std::isspace(static_cast<unsigned char>(s[idx]))) ++idx;
+                if (idx != s.size()) return VMValue();
+                return VMValue(val);
+            } catch (...) {
+                return VMValue();
+            }
+        }
+        if (name == "pad_start") {
+            if (args.size() < 2) return VMValue(args.empty() ? "" : toString(args[0]));
+            std::string s = toString(args[0]);
+            size_t targetLen = static_cast<size_t>(std::max(0.0, toNumber(args[1])));
+            std::string pad = args.size() >= 3 ? toString(args[2]) : " ";
+            if (pad.empty() || s.size() >= targetLen) return VMValue(s);
+            std::string prefix;
+            while (prefix.size() + s.size() < targetLen) {
+                prefix += pad;
+            }
+            if (prefix.size() + s.size() > targetLen) {
+                prefix.resize(targetLen - s.size());
+            }
+            return VMValue(prefix + s);
+        }
+        if (name == "pad_end") {
+            if (args.size() < 2) return VMValue(args.empty() ? "" : toString(args[0]));
+            std::string s = toString(args[0]);
+            size_t targetLen = static_cast<size_t>(std::max(0.0, toNumber(args[1])));
+            std::string pad = args.size() >= 3 ? toString(args[2]) : " ";
+            if (pad.empty() || s.size() >= targetLen) return VMValue(s);
+            while (s.size() < targetLen) {
+                s += pad;
+            }
+            if (s.size() > targetLen) {
+                s.resize(targetLen);
+            }
+            return VMValue(s);
+        }
+        if (name == "trim_start") {
+            if (args.empty()) return VMValue("");
+            std::string s = toString(args[0]);
+            size_t i = 0;
+            while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+            return VMValue(s.substr(i));
+        }
+        if (name == "trim_end") {
+            if (args.empty()) return VMValue("");
+            std::string s = toString(args[0]);
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+            return VMValue(s);
+        }
+        if (name == "last_index_of") {
+            if (args.size() < 2) return VMValue(-1.0);
+            std::string s = toString(args[0]);
+            std::string sub = toString(args[1]);
+            size_t p = s.rfind(sub);
+            return VMValue(p == std::string::npos ? -1.0 : static_cast<double>(p));
+        }
+        if (name == "to_fixed") {
+            if (args.empty()) return VMValue("0");
+            double v = toNumber(args[0]);
+            int digits = args.size() >= 2 ? std::max(0, std::min(20, static_cast<int>(toNumber(args[1])))) : 2;
+            std::ostringstream ss;
+            ss << std::fixed << std::setprecision(digits) << v;
+            return VMValue(ss.str());
+        }
+        if (name == "sign") {
+            if (args.empty()) return VMValue(0.0);
+            double v = toNumber(args[0]);
+            return VMValue(v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0));
+        }
+        if (name == "trunc") return VMValue(args.empty() ? 0.0 : std::trunc(toNumber(args[0])));
+        if (name == "cbrt") return VMValue(args.empty() ? 0.0 : std::cbrt(toNumber(args[0])));
+        if (name == "is_nan") return VMValue(!args.empty() && std::isnan(toNumber(args[0])));
+        if (name == "is_inf") return VMValue(!args.empty() && std::isinf(toNumber(args[0])));
         if (name == "join") {
             if (args.empty() || !std::holds_alternative<VMValue::Array>(args[0].data)) return VMValue("");
             const std::string separator = args.size() > 1 ? toString(args[1]) : "";
@@ -2333,6 +2695,16 @@ public:
             std::error_code ec;
             return VMValue(std::filesystem::exists(std::filesystem::path(toString(args[0])), ec));
         }
+        if (name == "fs.is_dir") {
+            if (args.empty()) return VMValue(false);
+            std::error_code ec;
+            return VMValue(std::filesystem::is_directory(std::filesystem::path(toString(args[0])), ec));
+        }
+        if (name == "fs.is_file") {
+            if (args.empty()) return VMValue(false);
+            std::error_code ec;
+            return VMValue(std::filesystem::is_regular_file(std::filesystem::path(toString(args[0])), ec));
+        }
         if (name == "fs.mkdir") {
             if (args.empty()) return VMValue(false);
             std::error_code ec;
@@ -2379,6 +2751,90 @@ public:
             } catch (...) {
                 return VMValue("");
             }
+        }
+        if (name == "fs.read_bytes") {
+            if (args.empty()) return VMValue();
+            try {
+                std::ifstream input(std::filesystem::path(toString(args[0])), std::ios::binary);
+                if (!input) return VMValue();
+                auto buf = std::make_shared<VMRawBuffer>();
+                buf->bytes.assign((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+                int64_t bid = ++vmBufferCounter_;
+                {
+                    std::lock_guard<std::mutex> lock(vmBufferRegistryMutex_);
+                    vmBufferRegistry_[bid] = buf;
+                }
+                VMValue::Object bobj;
+                bobj["__type__"] = VMValue(std::string("Buffer"));
+                bobj["__buf_id__"] = VMValue(static_cast<double>(bid));
+                bobj["length"] = VMValue(static_cast<double>(buf->bytes.size()));
+                return VMValue(bobj);
+            } catch (...) {
+                return VMValue();
+            }
+        }
+        if (name == "fs.write_bytes") {
+            if (args.size() < 2 || !std::holds_alternative<VMValue::Object>(args[1].data)) return VMValue(false);
+            try {
+                const auto& obj = std::get<VMValue::Object>(args[1].data);
+                auto it = obj.find("__buf_id__");
+                if (it == obj.end()) return VMValue(false);
+                std::shared_ptr<VMRawBuffer> buf;
+                {
+                    std::lock_guard<std::mutex> lock(vmBufferRegistryMutex_);
+                    auto bi = vmBufferRegistry_.find(static_cast<int64_t>(toNumber(it->second)));
+                    if (bi != vmBufferRegistry_.end()) buf = bi->second;
+                }
+                if (!buf) return VMValue(false);
+                std::filesystem::path target = std::filesystem::path(toString(args[0]));
+                if (!target.parent_path().empty()) std::filesystem::create_directories(target.parent_path());
+                std::ofstream out(target, std::ios::binary);
+                if (!out) return VMValue(false);
+                out.write(reinterpret_cast<const char*>(buf->bytes.data()), static_cast<std::streamsize>(buf->bytes.size()));
+                return VMValue(true);
+            } catch (...) {
+                return VMValue(false);
+            }
+        }
+        if (name == "fs.append") {
+            if (args.size() < 2) return VMValue(false);
+            try {
+                std::filesystem::path target = std::filesystem::path(toString(args[0]));
+                if (!target.parent_path().empty()) std::filesystem::create_directories(target.parent_path());
+                std::ofstream out(target, std::ios::binary | std::ios::app);
+                if (!out) return VMValue(false);
+                out << toString(args[1]);
+                return VMValue(true);
+            } catch (...) {
+                return VMValue(false);
+            }
+        }
+        if (name == "fs.rename" || name == "fs.move") {
+            if (args.size() < 2) return VMValue(false);
+            std::error_code ec;
+            std::filesystem::rename(std::filesystem::path(toString(args[0])), std::filesystem::path(toString(args[1])), ec);
+            return VMValue(!ec);
+        }
+        if (name == "fs.stat") {
+            VMValue::Object st;
+            if (args.empty()) {
+                st["exists"] = VMValue(false);
+                st["size"] = VMValue(0.0);
+                st["is_file"] = VMValue(false);
+                st["is_dir"] = VMValue(false);
+                return VMValue(st);
+            }
+            std::error_code ec;
+            std::filesystem::path p(toString(args[0]));
+            bool ex = std::filesystem::exists(p, ec);
+            bool isF = ex && std::filesystem::is_regular_file(p, ec);
+            bool isD = ex && std::filesystem::is_directory(p, ec);
+            double sz = isF ? static_cast<double>(std::filesystem::file_size(p, ec)) : 0.0;
+            st["exists"] = VMValue(ex);
+            st["size"] = VMValue(sz);
+            st["is_file"] = VMValue(isF);
+            st["is_dir"] = VMValue(isD);
+            return VMValue(st);
         }
         if (name == "fs.write") {
             if (args.size() < 2) return VMValue(false);

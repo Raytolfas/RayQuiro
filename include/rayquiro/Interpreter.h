@@ -175,6 +175,10 @@ public:
     int run(ProgramNode& program) {
         globals_ = std::make_shared<Environment>();
         globals_->define("pi", Value(3.14159265358979323846), true);
+        globals_->define("math.pi", Value(3.14159265358979323846), true);
+        globals_->define("math.e", Value(2.71828182845904523536), true);
+        globals_->define("math.inf", Value(std::numeric_limits<double>::infinity()), true);
+        globals_->define("math.nan", Value(std::numeric_limits<double>::quiet_NaN()), true);
         functions_.clear();
 
         for (const auto& statement : program.statements) {
@@ -201,6 +205,10 @@ public:
         if (!globals_) {
             globals_ = std::make_shared<Environment>();
             globals_->define("pi", Value(3.14159265358979323846), true);
+        globals_->define("math.pi", Value(3.14159265358979323846), true);
+        globals_->define("math.e", Value(2.71828182845904523536), true);
+        globals_->define("math.inf", Value(std::numeric_limits<double>::infinity()), true);
+        globals_->define("math.nan", Value(std::numeric_limits<double>::quiet_NaN()), true);
         }
     }
 
@@ -763,6 +771,10 @@ private:
     static inline std::unordered_map<int64_t, std::shared_ptr<RawBuffer>> bufferRegistry_;
     static inline std::mutex bufferRegistryMutex_;
     static inline std::atomic<int64_t> bufferCounter_{0};
+
+    static inline std::unordered_map<int64_t, std::shared_ptr<std::mutex>> mutexRegistry_;
+    static inline std::mutex mutexRegistryLock_;
+    static inline std::atomic<int64_t> mutexCounter_{0};
 
     static std::shared_ptr<RawBuffer> getBuffer(int64_t id) {
         std::lock_guard<std::mutex> lock(bufferRegistryMutex_);
@@ -1486,6 +1498,11 @@ private:
             if (binary->op == "<=") return lte(left, right);
             if (binary->op == ">") return gt(left, right);
             if (binary->op == ">=") return gte(left, right);
+            if (binary->op == "&") return Value(static_cast<double>(static_cast<int64_t>(to_number(left)) & static_cast<int64_t>(to_number(right))));
+            if (binary->op == "|") return Value(static_cast<double>(static_cast<int64_t>(to_number(left)) | static_cast<int64_t>(to_number(right))));
+            if (binary->op == "^") return Value(static_cast<double>(static_cast<int64_t>(to_number(left)) ^ static_cast<int64_t>(to_number(right))));
+            if (binary->op == "<<") return Value(static_cast<double>(static_cast<int64_t>(to_number(left)) << static_cast<int64_t>(to_number(right))));
+            if (binary->op == ">>") return Value(static_cast<double>(static_cast<int64_t>(to_number(left)) >> static_cast<int64_t>(to_number(right))));
             throw std::runtime_error("Unsupported operator: " + binary->op);
         }
 
@@ -1493,6 +1510,7 @@ private:
             const Value right = evaluate(unary->right.get(), env);
             if (unary->op == "!") return Value(!truthy(right));
             if (unary->op == "-") return Value(-to_number(right));
+            if (unary->op == "~") return Value(static_cast<double>(~static_cast<int64_t>(to_number(right))));
             throw std::runtime_error("Unsupported unary operator: " + unary->op);
         }
 
@@ -1540,6 +1558,13 @@ private:
             Value left = evaluate(nc->left.get(), env);
             if (!is_null(left)) return left;
             return evaluate(nc->right.get(), env);
+        }
+
+        if (auto tern = dynamic_cast<TernaryExpr*>(expr)) {
+            if (truthy(evaluate(tern->condition.get(), env))) {
+                return evaluate(tern->thenExpr.get(), env);
+            }
+            return evaluate(tern->elseExpr.get(), env);
         }
 
         if (auto oc = dynamic_cast<OptionalChainExpr*>(expr)) {
@@ -1606,7 +1631,13 @@ private:
                 auto a = static_cast<long long>(to_number(cur));
                 auto b = static_cast<long long>(to_number(rhs));
                 result = Value(b != 0 ? static_cast<double>(a % b) : 0.0);
-            } else result = add(cur, rhs);
+            }
+            else if (op == "&") result = Value(static_cast<double>(static_cast<int64_t>(to_number(cur)) & static_cast<int64_t>(to_number(rhs))));
+            else if (op == "|") result = Value(static_cast<double>(static_cast<int64_t>(to_number(cur)) | static_cast<int64_t>(to_number(rhs))));
+            else if (op == "^") result = Value(static_cast<double>(static_cast<int64_t>(to_number(cur)) ^ static_cast<int64_t>(to_number(rhs))));
+            else if (op == "<<") result = Value(static_cast<double>(static_cast<int64_t>(to_number(cur)) << static_cast<int64_t>(to_number(rhs))));
+            else if (op == ">>") result = Value(static_cast<double>(static_cast<int64_t>(to_number(cur)) >> static_cast<int64_t>(to_number(rhs))));
+            else result = add(cur, rhs);
             env->assign(compAssign->name, result);
             return result;
         }
@@ -2467,7 +2498,41 @@ private:
     }
 
     std::optional<Value> callBuiltin(const std::string& builtin, const std::vector<Value>& args, const std::shared_ptr<Environment>& callEnv = nullptr) {
-        if (builtin == "print" || builtin == "log.info") return builtin_print(args);
+        if (builtin == "print" || builtin == "println" || builtin == "log.info") return builtin_print(args);
+        if (builtin == "write" || builtin == "io.write") {
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (i) std::cout << " ";
+                std::cout << to_string(args[i]);
+            }
+            std::cout << std::flush;
+            return Value();
+        }
+        if (builtin == "eprint" || builtin == "eprintln") {
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (i) std::cerr << " ";
+                std::cerr << to_string(args[i]);
+            }
+            std::cerr << std::endl;
+            return Value();
+        }
+        if (builtin == "input" || builtin == "io.read_line" || builtin == "readline") {
+            if (!args.empty()) {
+                std::cout << to_string(args[0]) << std::flush;
+            }
+            std::string line;
+            if (!std::getline(std::cin, line)) {
+                return Value(std::string(""));
+            }
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            return Value(line);
+        }
+        if (builtin == "stdin_read" || builtin == "io.read_all") {
+            std::ostringstream ss;
+            ss << std::cin.rdbuf();
+            return Value(ss.str());
+        }
         if (builtin == "len" || builtin == "length") return builtin_len(args);
         if (builtin == "str" || builtin == "to_string") return builtin_str(args);
         if (builtin == "num") return builtin_num(args);
@@ -2723,6 +2788,368 @@ private:
         if (builtin == "range") return builtin_range(args);
         if (builtin == "push") return builtin_push(args);
         if (builtin == "pop") return builtin_pop(args);
+        if (builtin == "keys") {
+            Value res = Value::array();
+            if (!args.empty() && is_object(args[0])) {
+                for (const auto& kv : *args[0].as_object()) {
+                    res.as_array()->push_back(Value(kv.first));
+                }
+            }
+            return res;
+        }
+        if (builtin == "values") {
+            Value res = Value::array();
+            if (!args.empty() && is_object(args[0])) {
+                for (const auto& kv : *args[0].as_object()) {
+                    res.as_array()->push_back(kv.second);
+                }
+            }
+            return res;
+        }
+        if (builtin == "entries") {
+            Value res = Value::array();
+            if (!args.empty() && is_object(args[0])) {
+                for (const auto& kv : *args[0].as_object()) {
+                    Value pair = Value::array();
+                    pair.as_array()->push_back(Value(kv.first));
+                    pair.as_array()->push_back(kv.second);
+                    res.as_array()->push_back(pair);
+                }
+            }
+            return res;
+        }
+        if (builtin == "has_key") {
+            if (args.size() < 2 || !is_object(args[0])) return Value(false);
+            return Value(args[0].as_object()->find(to_string(args[1])) != args[0].as_object()->end());
+        }
+        if (builtin == "delete_key") {
+            if (args.size() < 2 || !is_object(args[0])) return args.empty() ? Value() : args[0];
+            args[0].as_object()->erase(to_string(args[1]));
+            return args[0];
+        }
+        if (builtin == "merge") {
+            Value res = Value::object();
+            if (!args.empty() && is_object(args[0])) {
+                for (const auto& kv : *args[0].as_object()) (*res.as_object())[kv.first] = kv.second;
+            }
+            if (args.size() >= 2 && is_object(args[1])) {
+                for (const auto& kv : *args[1].as_object()) (*res.as_object())[kv.first] = kv.second;
+            }
+            return res;
+        }
+        if (builtin == "sort") {
+            Value res = Value::array();
+            if (!args.empty() && is_array(args[0])) {
+                *res.as_array() = *args[0].as_array();
+                std::sort(res.as_array()->begin(), res.as_array()->end(), [](const Value& a, const Value& b) {
+                    if (is_number(a) && is_number(b)) return to_number(a) < to_number(b);
+                    return to_string(a) < to_string(b);
+                });
+            }
+            return res;
+        }
+        if (builtin == "reverse") {
+            if (args.empty()) return Value();
+            if (is_array(args[0])) {
+                Value res = Value::array();
+                *res.as_array() = *args[0].as_array();
+                std::reverse(res.as_array()->begin(), res.as_array()->end());
+                return res;
+            }
+            if (is_string(args[0])) {
+                std::string s = to_string(args[0]);
+                std::reverse(s.begin(), s.end());
+                return Value(s);
+            }
+            return args[0];
+        }
+        if (builtin == "index_of") {
+            if (args.size() < 2) return Value(-1.0);
+            if (is_array(args[0])) {
+                const auto& arr = *args[0].as_array();
+                std::string target = to_string(args[1]);
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (to_string(arr[i]) == target) return Value(static_cast<double>(i));
+                }
+                return Value(-1.0);
+            }
+            if (is_string(args[0])) {
+                size_t p = to_string(args[0]).find(to_string(args[1]));
+                return Value(p == std::string::npos ? -1.0 : static_cast<double>(p));
+            }
+            return Value(-1.0);
+        }
+        if (builtin == "shift") {
+            if (args.empty() || !is_array(args[0])) return Value();
+            auto& arr = *args[0].as_array();
+            if (arr.empty()) return Value();
+            Value first = arr.front();
+            arr.erase(arr.begin());
+            return first;
+        }
+        if (builtin == "unshift") {
+            if (args.size() < 2 || !is_array(args[0])) return Value::array();
+            Value res = Value::array();
+            *res.as_array() = *args[0].as_array();
+            res.as_array()->insert(res.as_array()->begin(), args[1]);
+            return res;
+        }
+        if (builtin == "unique") {
+            Value res = Value::array();
+            if (!args.empty() && is_array(args[0])) {
+                std::unordered_set<std::string> seen;
+                for (const auto& item : *args[0].as_array()) {
+                    if (seen.insert(to_string(item)).second) res.as_array()->push_back(item);
+                }
+            }
+            return res;
+        }
+        if (builtin == "flat") {
+            Value res = Value::array();
+            if (!args.empty() && is_array(args[0])) {
+                for (const auto& item : *args[0].as_array()) {
+                    if (is_array(item)) {
+                        for (const auto& sub : *item.as_array()) res.as_array()->push_back(sub);
+                    } else {
+                        res.as_array()->push_back(item);
+                    }
+                }
+            }
+            return res;
+        }
+        if (builtin == "zip") {
+            Value res = Value::array();
+            if (args.size() >= 2 && is_array(args[0]) && is_array(args[1])) {
+                const auto& a = *args[0].as_array();
+                const auto& b = *args[1].as_array();
+                size_t n = std::min(a.size(), b.size());
+                for (size_t i = 0; i < n; ++i) {
+                    Value pair = Value::array();
+                    pair.as_array()->push_back(a[i]);
+                    pair.as_array()->push_back(b[i]);
+                    res.as_array()->push_back(pair);
+                }
+            }
+            return res;
+        }
+        if (builtin == "enumerate") {
+            Value res = Value::array();
+            if (!args.empty() && is_array(args[0])) {
+                const auto& arr = *args[0].as_array();
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    Value pair = Value::array();
+                    pair.as_array()->push_back(Value(static_cast<double>(i)));
+                    pair.as_array()->push_back(arr[i]);
+                    res.as_array()->push_back(pair);
+                }
+            }
+            return res;
+        }
+        if (builtin == "sum") {
+            double total = 0.0;
+            if (!args.empty() && is_array(args[0])) {
+                for (const auto& item : *args[0].as_array()) total += to_number(item);
+            }
+            return Value(total);
+        }
+        if (builtin == "chars") {
+            Value res = Value::array();
+            if (!args.empty()) {
+                std::string s = to_string(args[0]);
+                for (char ch : s) res.as_array()->push_back(Value(std::string(1, ch)));
+            }
+            return res;
+        }
+        if (builtin == "mutex.create") {
+            int64_t id = ++mutexCounter_;
+            {
+                std::lock_guard<std::mutex> lock(mutexRegistryLock_);
+                mutexRegistry_[id] = std::make_shared<std::mutex>();
+            }
+            Value obj = Value::object();
+            (*obj.as_object())["__type__"] = Value(std::string("Mutex"));
+            (*obj.as_object())["__mutex_id__"] = Value(static_cast<double>(id));
+            return obj;
+        }
+        if (builtin == "mutex.lock") {
+            if (!args.empty() && is_object(args[0])) {
+                auto it = args[0].as_object()->find("__mutex_id__");
+                if (it != args[0].as_object()->end()) {
+                    std::shared_ptr<std::mutex> mtx;
+                    {
+                        std::lock_guard<std::mutex> lock(mutexRegistryLock_);
+                        auto mi = mutexRegistry_.find(static_cast<int64_t>(to_number(it->second)));
+                        if (mi != mutexRegistry_.end()) mtx = mi->second;
+                    }
+                    if (mtx) { mtx->lock(); return Value(true); }
+                }
+            }
+            return Value(false);
+        }
+        if (builtin == "mutex.unlock") {
+            if (!args.empty() && is_object(args[0])) {
+                auto it = args[0].as_object()->find("__mutex_id__");
+                if (it != args[0].as_object()->end()) {
+                    std::shared_ptr<std::mutex> mtx;
+                    {
+                        std::lock_guard<std::mutex> lock(mutexRegistryLock_);
+                        auto mi = mutexRegistry_.find(static_cast<int64_t>(to_number(it->second)));
+                        if (mi != mutexRegistry_.end()) mtx = mi->second;
+                    }
+                    if (mtx) { mtx->unlock(); return Value(true); }
+                }
+            }
+            return Value(false);
+        }
+        if (builtin == "map") {
+            Value res = Value::array();
+            if (args.size() >= 2 && is_array(args[0]) && is_lambda(args[1])) {
+                const auto& arr = *args[0].as_array();
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    res.as_array()->push_back(callLambda(args[1], {arr[i], Value(static_cast<double>(i))}, globals_));
+                }
+            }
+            return res;
+        }
+        if (builtin == "filter") {
+            Value res = Value::array();
+            if (args.size() >= 2 && is_array(args[0]) && is_lambda(args[1])) {
+                const auto& arr = *args[0].as_array();
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (truthy(callLambda(args[1], {arr[i], Value(static_cast<double>(i))}, globals_))) {
+                        res.as_array()->push_back(arr[i]);
+                    }
+                }
+            }
+            return res;
+        }
+        if (builtin == "reduce") {
+            if (args.size() < 2 || !is_array(args[0]) || !is_lambda(args[1])) return args.size() >= 3 ? args[2] : Value();
+            const auto& arr = *args[0].as_array();
+            size_t startIdx = 0;
+            Value acc;
+            if (args.size() >= 3) {
+                acc = args[2];
+            } else {
+                if (arr.empty()) return Value();
+                acc = arr[0];
+                startIdx = 1;
+            }
+            for (size_t i = startIdx; i < arr.size(); ++i) {
+                acc = callLambda(args[1], {acc, arr[i], Value(static_cast<double>(i))}, globals_);
+            }
+            return acc;
+        }
+        if (builtin == "find") {
+            if (args.size() >= 2 && is_array(args[0]) && is_lambda(args[1])) {
+                const auto& arr = *args[0].as_array();
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (truthy(callLambda(args[1], {arr[i], Value(static_cast<double>(i))}, globals_))) {
+                        return arr[i];
+                    }
+                }
+            }
+            return Value();
+        }
+        if (builtin == "every") {
+            if (args.size() < 2 || !is_array(args[0]) || !is_lambda(args[1])) return Value(false);
+            const auto& arr = *args[0].as_array();
+            for (size_t i = 0; i < arr.size(); ++i) {
+                if (!truthy(callLambda(args[1], {arr[i], Value(static_cast<double>(i))}, globals_))) return Value(false);
+            }
+            return Value(true);
+        }
+        if (builtin == "some") {
+            if (args.size() < 2 || !is_array(args[0]) || !is_lambda(args[1])) return Value(false);
+            const auto& arr = *args[0].as_array();
+            for (size_t i = 0; i < arr.size(); ++i) {
+                if (truthy(callLambda(args[1], {arr[i], Value(static_cast<double>(i))}, globals_))) return Value(true);
+            }
+            return Value(false);
+        }
+        if (builtin == "parse_int") {
+            if (args.empty()) return Value();
+            std::string s = to_string(args[0]);
+            int base = args.size() >= 2 ? static_cast<int>(to_number(args[1])) : 10;
+            try {
+                size_t idx = 0;
+                long long val = std::stoll(s, &idx, base);
+                while (idx < s.size() && std::isspace(static_cast<unsigned char>(s[idx]))) ++idx;
+                if (idx != s.size()) return Value();
+                return Value(static_cast<double>(val));
+            } catch (...) {
+                return Value();
+            }
+        }
+        if (builtin == "parse_float") {
+            if (args.empty()) return Value();
+            std::string s = to_string(args[0]);
+            try {
+                size_t idx = 0;
+                double val = std::stod(s, &idx);
+                while (idx < s.size() && std::isspace(static_cast<unsigned char>(s[idx]))) ++idx;
+                if (idx != s.size()) return Value();
+                return Value(val);
+            } catch (...) {
+                return Value();
+            }
+        }
+        if (builtin == "pad_start") {
+            if (args.size() < 2) return Value(args.empty() ? std::string("") : to_string(args[0]));
+            std::string s = to_string(args[0]);
+            size_t targetLen = static_cast<size_t>(std::max(0.0, to_number(args[1])));
+            std::string pad = args.size() >= 3 ? to_string(args[2]) : " ";
+            if (pad.empty() || s.size() >= targetLen) return Value(s);
+            std::string prefix;
+            while (prefix.size() + s.size() < targetLen) prefix += pad;
+            if (prefix.size() + s.size() > targetLen) prefix.resize(targetLen - s.size());
+            return Value(prefix + s);
+        }
+        if (builtin == "pad_end") {
+            if (args.size() < 2) return Value(args.empty() ? std::string("") : to_string(args[0]));
+            std::string s = to_string(args[0]);
+            size_t targetLen = static_cast<size_t>(std::max(0.0, to_number(args[1])));
+            std::string pad = args.size() >= 3 ? to_string(args[2]) : " ";
+            if (pad.empty() || s.size() >= targetLen) return Value(s);
+            while (s.size() < targetLen) s += pad;
+            if (s.size() > targetLen) s.resize(targetLen);
+            return Value(s);
+        }
+        if (builtin == "trim_start") {
+            if (args.empty()) return Value(std::string(""));
+            std::string s = to_string(args[0]);
+            size_t i = 0;
+            while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+            return Value(s.substr(i));
+        }
+        if (builtin == "trim_end") {
+            if (args.empty()) return Value(std::string(""));
+            std::string s = to_string(args[0]);
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+            return Value(s);
+        }
+        if (builtin == "last_index_of") {
+            if (args.size() < 2) return Value(-1.0);
+            size_t p = to_string(args[0]).rfind(to_string(args[1]));
+            return Value(p == std::string::npos ? -1.0 : static_cast<double>(p));
+        }
+        if (builtin == "to_fixed") {
+            if (args.empty()) return Value(std::string("0"));
+            double v = to_number(args[0]);
+            int digits = args.size() >= 2 ? std::max(0, std::min(20, static_cast<int>(to_number(args[1])))) : 2;
+            std::ostringstream ss;
+            ss << std::fixed << std::setprecision(digits) << v;
+            return Value(ss.str());
+        }
+        if (builtin == "sign") {
+            if (args.empty()) return Value(0.0);
+            double v = to_number(args[0]);
+            return Value(v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0));
+        }
+        if (builtin == "trunc") return Value(args.empty() ? 0.0 : std::trunc(to_number(args[0])));
+        if (builtin == "cbrt") return Value(args.empty() ? 0.0 : std::cbrt(to_number(args[0])));
+        if (builtin == "is_nan") return Value(!args.empty() && std::isnan(to_number(args[0])));
+        if (builtin == "is_inf") return Value(!args.empty() && std::isinf(to_number(args[0])));
         if (builtin == "join") return builtin_join(args);
         if (builtin == "split") return builtin_split(args);
         if (builtin == "upper") return builtin_upper(args);
@@ -2820,6 +3247,85 @@ private:
         if (builtin == "fs.read") return builtin_fs_read(args);
         if (builtin == "fs.write") return builtin_fs_write(args);
         if (builtin == "fs.readdir" || builtin == "fs.read_dir") return builtin_fs_readdir(args);
+        if (builtin == "fs.is_dir") {
+            if (args.empty()) return Value(false);
+            std::error_code ec;
+            return Value(std::filesystem::is_directory(std::filesystem::path(to_string(args[0])), ec));
+        }
+        if (builtin == "fs.is_file") {
+            if (args.empty()) return Value(false);
+            std::error_code ec;
+            return Value(std::filesystem::is_regular_file(std::filesystem::path(to_string(args[0])), ec));
+        }
+        if (builtin == "fs.read_bytes") {
+            if (args.empty()) return Value();
+            try {
+                std::ifstream input(std::filesystem::path(to_string(args[0])), std::ios::binary);
+                if (!input) return Value();
+                auto buf = std::make_shared<RawBuffer>();
+                buf->bytes.assign((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+                return makeBufferValue(buf);
+            } catch (...) {
+                return Value();
+            }
+        }
+        if (builtin == "fs.write_bytes") {
+            if (args.size() < 2 || !is_object(args[1])) return Value(false);
+            try {
+                auto it = args[1].as_object()->find("__buf_id__");
+                if (it == args[1].as_object()->end()) return Value(false);
+                auto buf = getBuffer(static_cast<int64_t>(to_number(it->second)));
+                if (!buf) return Value(false);
+                std::filesystem::path target(to_string(args[0]));
+                if (!target.parent_path().empty()) std::filesystem::create_directories(target.parent_path());
+                std::ofstream out(target, std::ios::binary);
+                if (!out) return Value(false);
+                out.write(reinterpret_cast<const char*>(buf->bytes.data()), static_cast<std::streamsize>(buf->bytes.size()));
+                return Value(true);
+            } catch (...) {
+                return Value(false);
+            }
+        }
+        if (builtin == "fs.append") {
+            if (args.size() < 2) return Value(false);
+            try {
+                std::filesystem::path target(to_string(args[0]));
+                if (!target.parent_path().empty()) std::filesystem::create_directories(target.parent_path());
+                std::ofstream out(target, std::ios::binary | std::ios::app);
+                if (!out) return Value(false);
+                out << to_string(args[1]);
+                return Value(true);
+            } catch (...) {
+                return Value(false);
+            }
+        }
+        if (builtin == "fs.rename" || builtin == "fs.move") {
+            if (args.size() < 2) return Value(false);
+            std::error_code ec;
+            std::filesystem::rename(std::filesystem::path(to_string(args[0])), std::filesystem::path(to_string(args[1])), ec);
+            return Value(!ec);
+        }
+        if (builtin == "fs.stat") {
+            Value st = Value::object();
+            if (args.empty()) {
+                (*st.as_object())["exists"] = Value(false);
+                (*st.as_object())["size"] = Value(0.0);
+                (*st.as_object())["is_file"] = Value(false);
+                (*st.as_object())["is_dir"] = Value(false);
+                return st;
+            }
+            std::error_code ec;
+            std::filesystem::path p(to_string(args[0]));
+            bool ex = std::filesystem::exists(p, ec);
+            bool isF = ex && std::filesystem::is_regular_file(p, ec);
+            bool isD = ex && std::filesystem::is_directory(p, ec);
+            double sz = isF ? static_cast<double>(std::filesystem::file_size(p, ec)) : 0.0;
+            (*st.as_object())["exists"] = Value(ex);
+            (*st.as_object())["size"] = Value(sz);
+            (*st.as_object())["is_file"] = Value(isF);
+            (*st.as_object())["is_dir"] = Value(isD);
+            return st;
+        }
         if (builtin == "process.run") return builtin_process_run(args);
         if (builtin == "process.exe_dir") return builtin_process_exe_dir(args);
         if (builtin == "env.get") return builtin_env_get(args);

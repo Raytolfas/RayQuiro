@@ -66,6 +66,12 @@ enum class OpCode : std::uint8_t {
     AppendLocal,
     AppendObjGlobal,
     AppendObjLocal,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
+    Shl,
+    Shr,
 };
 
 struct Instruction {

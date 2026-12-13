@@ -114,6 +114,13 @@ class Generator {
             return;
         }
 
+        if (auto tern = dynamic_cast<TernaryExpr*>(expr)) {
+            scanExpr(tern->condition.get());
+            scanExpr(tern->thenExpr.get());
+            scanExpr(tern->elseExpr.get());
+            return;
+        }
+
         if (auto unary = dynamic_cast<UnaryExpr*>(expr)) {
             scanExpr(unary->right.get());
             return;
@@ -274,7 +281,11 @@ class Generator {
 
     std::string builtinName(const std::string& name) const {
         const std::string builtin = canonicalizeBuiltinName(name);
-        if (builtin == "print" || builtin == "log.info") return "rq::print";
+        if (builtin == "print" || builtin == "println" || builtin == "log.info") return "rq::print";
+        if (builtin == "write" || builtin == "io.write") return "rq::write_out";
+        if (builtin == "eprint" || builtin == "eprintln") return "rq::eprint";
+        if (builtin == "input" || builtin == "io.read_line" || builtin == "readline") return "rq::input";
+        if (builtin == "stdin_read" || builtin == "io.read_all") return "rq::stdin_read";
         if (builtin == "assert") return "rq::assert_val";
         if (builtin == "assert_eq") return "rq::assert_eq";
         if (builtin == "assert_ne") return "rq::assert_ne";
@@ -313,6 +324,11 @@ class Generator {
         if (builtin == "datetime.timestamp" || builtin == "datetime_timestamp") return "rq::datetime_timestamp";
         if (builtin == "datetime.format" || builtin == "datetime_format") return "rq::datetime_format";
         if (builtin == "fs.readdir" || builtin == "fs_readdir" || builtin == "fs.read_dir") return "rq::fs_readdir";
+        if (builtin == "fs.read_bytes") return "rq::fs_read_bytes";
+        if (builtin == "fs.write_bytes") return "rq::fs_write_bytes";
+        if (builtin == "fs.append") return "rq::fs_append";
+        if (builtin == "fs.rename" || builtin == "fs.move") return "rq::fs_rename";
+        if (builtin == "fs.stat") return "rq::fs_stat";
         if (builtin == "path.abs" || builtin == "path_abs") return "rq::path_abs";
         if (builtin == "path.stem" || builtin == "path_stem") return "rq::path_stem";
         if (builtin == "env.all" || builtin == "env_all") return "rq::env_all";
@@ -339,6 +355,47 @@ class Generator {
         if (builtin == "range") return "rq::range";
         if (builtin == "push") return "rq::push";
         if (builtin == "pop") return "rq::pop";
+        if (builtin == "keys") return "rq::keys";
+        if (builtin == "values") return "rq::values";
+        if (builtin == "entries") return "rq::entries";
+        if (builtin == "has_key") return "rq::has_key";
+        if (builtin == "delete_key") return "rq::delete_key";
+        if (builtin == "merge") return "rq::merge";
+        if (builtin == "sort") return "rq::sort";
+        if (builtin == "reverse") return "rq::reverse";
+        if (builtin == "index_of") return "rq::index_of";
+        if (builtin == "shift") return "rq::shift";
+        if (builtin == "unshift") return "rq::unshift";
+        if (builtin == "unique") return "rq::unique";
+        if (builtin == "flat") return "rq::flat";
+        if (builtin == "zip") return "rq::zip";
+        if (builtin == "enumerate") return "rq::enumerate_arr";
+        if (builtin == "sum") return "rq::sum_arr";
+        if (builtin == "chars") return "rq::chars_str";
+        if (builtin == "mutex.create") return "rq::mutex_create";
+        if (builtin == "mutex.lock") return "rq::mutex_lock";
+        if (builtin == "mutex.unlock") return "rq::mutex_unlock";
+        if (builtin == "fs.is_dir") return "rq::fs_is_dir";
+        if (builtin == "fs.is_file") return "rq::fs_is_file";
+        if (builtin == "map") return "rq::map_arr";
+        if (builtin == "filter") return "rq::filter_arr";
+        if (builtin == "reduce") return "rq::reduce_arr";
+        if (builtin == "find") return "rq::find_arr";
+        if (builtin == "every") return "rq::every_arr";
+        if (builtin == "some") return "rq::some_arr";
+        if (builtin == "parse_int") return "rq::parse_int";
+        if (builtin == "parse_float") return "rq::parse_float";
+        if (builtin == "pad_start") return "rq::pad_start";
+        if (builtin == "pad_end") return "rq::pad_end";
+        if (builtin == "trim_start") return "rq::trim_start";
+        if (builtin == "trim_end") return "rq::trim_end";
+        if (builtin == "last_index_of") return "rq::last_index_of";
+        if (builtin == "to_fixed") return "rq::to_fixed";
+        if (builtin == "sign") return "rq::sign";
+        if (builtin == "trunc") return "rq::trunc_val";
+        if (builtin == "cbrt") return "rq::cbrt_val";
+        if (builtin == "is_nan") return "rq::is_nan_val";
+        if (builtin == "is_inf") return "rq::is_inf_val";
         if (builtin == "join") return "rq::join";
         if (builtin == "split") return "rq::split";
         if (builtin == "upper") return "rq::upper";
@@ -604,6 +661,15 @@ class Generator {
             if (identifier->name == "pi" || identifier->name == "math.pi") {
                 return "rq::Value(3.14159265358979323846)";
             }
+            if (identifier->name == "math.e") {
+                return "rq::Value(2.71828182845904523536)";
+            }
+            if (identifier->name == "math.inf") {
+                return "rq::Value(std::numeric_limits<double>::infinity())";
+            }
+            if (identifier->name == "math.nan") {
+                return "rq::Value(std::numeric_limits<double>::quiet_NaN())";
+            }
             return mangleSymbol(identifier->name);
         }
 
@@ -622,6 +688,11 @@ class Generator {
             if (binary->op == "<=") return "rq::lte(" + left + ", " + right + ")";
             if (binary->op == ">") return "rq::gt(" + left + ", " + right + ")";
             if (binary->op == ">=") return "rq::gte(" + left + ", " + right + ")";
+            if (binary->op == "&") return "rq::bit_and(" + left + ", " + right + ")";
+            if (binary->op == "|") return "rq::bit_or(" + left + ", " + right + ")";
+            if (binary->op == "^") return "rq::bit_xor(" + left + ", " + right + ")";
+            if (binary->op == "<<") return "rq::shl(" + left + ", " + right + ")";
+            if (binary->op == ">>") return "rq::shr(" + left + ", " + right + ")";
             if (binary->op == "&&") return "rq::Value(rq::truthy(" + left + ") && rq::truthy(" + right + "))";
             if (binary->op == "||") return "rq::Value(rq::truthy(" + left + ") || rq::truthy(" + right + "))";
         }
@@ -630,6 +701,7 @@ class Generator {
             const std::string right = genExpr(unary->right.get());
             if (unary->op == "!") return "rq::Value(!rq::truthy(" + right + "))";
             if (unary->op == "-") return "rq::Value(-rq::to_number(" + right + "))";
+            if (unary->op == "~") return "rq::bit_not(" + right + ")";
         }
 
         if (auto call = dynamic_cast<CallExpr*>(expr)) {
@@ -646,7 +718,7 @@ class Generator {
                     prefix != "net" && prefix != "http" && prefix != "db" && prefix != "time" &&
                     prefix != "json" && prefix != "buffer" && prefix != "struct" && prefix != "ffi" &&
                     prefix != "hash" && prefix != "crypto" && prefix != "path" && prefix != "math" &&
-                    prefix != "datetime" && prefix != "arena" && prefix != "wasm" && prefix != "regex") {
+                    prefix != "datetime" && prefix != "arena" && prefix != "wasm" && prefix != "regex" && prefix != "io" && prefix != "mutex") {
                     return "rq::method_call(" + mangleSymbol(prefix) + ", \"" + escapeString(method) + "\", " + genValueVector(call->args) + ")";
                 }
                 return "rq::native_call(\"" + escapeString(canonical) + "\", " + genValueVector(call->args) + ")";
@@ -702,6 +774,10 @@ class Generator {
             return "rq::coalesce(" + genExpr(nullCoalesce->left.get()) + ", [&](){ return " + genExpr(nullCoalesce->right.get()) + "; })";
         }
 
+        if (auto tern = dynamic_cast<TernaryExpr*>(expr)) {
+            return "(rq::truthy(" + genExpr(tern->condition.get()) + ") ? (" + genExpr(tern->thenExpr.get()) + ") : (" + genExpr(tern->elseExpr.get()) + "))";
+        }
+
         if (auto optChain = dynamic_cast<OptionalChainExpr*>(expr)) {
             std::string idx = optChain->index ? genExpr(optChain->index.get()) : ("rq::Value(\"" + escapeString(optChain->field) + "\")");
             return "rq::optional_chain(" + genExpr(optChain->object.get()) + ", " + idx + ")";
@@ -733,6 +809,11 @@ class Generator {
             if (comp->op == "*") return "(" + sym + " = rq::mul(" + sym + ", " + val + "))";
             if (comp->op == "/") return "(" + sym + " = rq::div(" + sym + ", " + val + "))";
             if (comp->op == "%") return "(" + sym + " = rq::mod(" + sym + ", " + val + "))";
+            if (comp->op == "&") return "(" + sym + " = rq::bit_and(" + sym + ", " + val + "))";
+            if (comp->op == "|") return "(" + sym + " = rq::bit_or(" + sym + ", " + val + "))";
+            if (comp->op == "^") return "(" + sym + " = rq::bit_xor(" + sym + ", " + val + "))";
+            if (comp->op == "<<") return "(" + sym + " = rq::shl(" + sym + ", " + val + "))";
+            if (comp->op == ">>") return "(" + sym + " = rq::shr(" + sym + ", " + val + "))";
         }
 
         if (auto post = dynamic_cast<PostfixExpr*>(expr)) {
@@ -853,11 +934,24 @@ class Generator {
 
         if (auto forIn = dynamic_cast<ForInStmt*>(stmt)) {
             std::string itName = "_rq_it_" + std::to_string(tempVarCounter_++);
-            std::string itemVar = forIn->valVar.empty() ? forIn->keyVar : forIn->valVar;
             outStream << indent << "rq::Value " << itName << " = " << genExpr(forIn->iterable.get()) << ";\n";
             outStream << indent << "if (rq::is_array(" << itName << ")) {\n";
-            outStream << indent << "    for (const auto& _item : *" << itName << ".as_array()) {\n";
-            outStream << indent << "        rq::Value " << mangleSymbol(itemVar) << " = _item;\n";
+            outStream << indent << "    const auto& _arr = *" << itName << ".as_array();\n";
+            outStream << indent << "    for (size_t _idx = 0; _idx < _arr.size(); ++_idx) {\n";
+            if (forIn->valVar.empty()) {
+                outStream << indent << "        rq::Value " << mangleSymbol(forIn->keyVar) << " = _arr[_idx];\n";
+            } else {
+                outStream << indent << "        rq::Value " << mangleSymbol(forIn->keyVar) << " = _arr[_idx];\n";
+                outStream << indent << "        rq::Value " << mangleSymbol(forIn->valVar) << " = rq::Value(static_cast<double>(_idx));\n";
+            }
+            genStmtBlockBody(outStream, forIn->body.get(), indent + "        ");
+            outStream << indent << "    }\n";
+            outStream << indent << "} else if (rq::is_object(" << itName << ")) {\n";
+            outStream << indent << "    for (const auto& _kv : *" << itName << ".as_object()) {\n";
+            outStream << indent << "        rq::Value " << mangleSymbol(forIn->keyVar) << " = rq::Value(_kv.first);\n";
+            if (!forIn->valVar.empty()) {
+                outStream << indent << "        rq::Value " << mangleSymbol(forIn->valVar) << " = _kv.second;\n";
+            }
             genStmtBlockBody(outStream, forIn->body.get(), indent + "        ");
             outStream << indent << "    }\n";
             outStream << indent << "}\n";
@@ -1104,11 +1198,13 @@ public:
         out << "#include <string>\n";
         out << "#include <thread>\n";
         out << "#include <unordered_map>\n";
+        out << "#include <unordered_set>\n";
         out << "#include <variant>\n";
         out << "#include <vector>\n";
         out << "#include <cstring>\n";
         out << "#include <functional>\n";
         out << "#include <iomanip>\n";
+        out << "#include <limits>\n";
         out << "#include <queue>\n";
         out << "#include <mutex>\n";
         out << "#include <condition_variable>\n";

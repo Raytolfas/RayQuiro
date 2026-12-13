@@ -637,18 +637,20 @@ private:
     }
 
     std::unique_ptr<Expr> parseAssignment() {
-        auto expr = parseNullCoalesce();
+        auto expr = parseTernary();
 
         if (match({TokenType::PLUS_EQUALS, TokenType::MINUS_EQUALS,
                    TokenType::STAR_EQUALS, TokenType::SLASH_EQUALS,
-                   TokenType::PERCENT_EQUALS})) {
+                   TokenType::PERCENT_EQUALS, TokenType::AMP_EQUALS,
+                   TokenType::PIPE_EQUALS, TokenType::CARET_EQUALS,
+                   TokenType::SHL_EQUALS, TokenType::SHR_EQUALS})) {
             std::string op = previous().value;
             auto rhs = parseAssignment();
 
             if (auto id = dynamic_cast<IdentifierExpr*>(expr.get())) {
                 auto node = std::make_unique<CompoundAssignExpr>();
                 node->name = id->name;
-                node->op = std::string(1, op[0]);
+                node->op = op.substr(0, op.size() - 1);
                 node->value = std::move(rhs);
                 return node;
             }
@@ -670,6 +672,21 @@ private:
                 return setIdx;
             }
             throw error("Invalid assignment target", previous());
+        }
+        return expr;
+    }
+
+    std::unique_ptr<Expr> parseTernary() {
+        auto expr = parseNullCoalesce();
+        if (match({TokenType::QUESTION})) {
+            auto thenExpr = parseExpression();
+            expect(TokenType::COLON, "Expected ':' in ternary expression");
+            auto elseExpr = parseTernary();
+            auto node = std::make_unique<TernaryExpr>();
+            node->condition = std::move(expr);
+            node->thenExpr = std::move(thenExpr);
+            node->elseExpr = std::move(elseExpr);
+            return node;
         }
         return expr;
     }
@@ -701,8 +718,50 @@ private:
     }
 
     std::unique_ptr<Expr> parseAnd() {
-        auto expr = parseEquality();
+        auto expr = parseBitOr();
         while (match({TokenType::AND_AND})) {
+            std::string op = previous().value;
+            auto right = parseBitOr();
+            auto bin = std::make_unique<BinaryExpr>();
+            bin->op = op;
+            bin->left = std::move(expr);
+            bin->right = std::move(right);
+            expr = std::move(bin);
+        }
+        return expr;
+    }
+
+    std::unique_ptr<Expr> parseBitOr() {
+        auto expr = parseBitXor();
+        while (match({TokenType::PIPE})) {
+            std::string op = previous().value;
+            auto right = parseBitXor();
+            auto bin = std::make_unique<BinaryExpr>();
+            bin->op = op;
+            bin->left = std::move(expr);
+            bin->right = std::move(right);
+            expr = std::move(bin);
+        }
+        return expr;
+    }
+
+    std::unique_ptr<Expr> parseBitXor() {
+        auto expr = parseBitAnd();
+        while (match({TokenType::CARET})) {
+            std::string op = previous().value;
+            auto right = parseBitAnd();
+            auto bin = std::make_unique<BinaryExpr>();
+            bin->op = op;
+            bin->left = std::move(expr);
+            bin->right = std::move(right);
+            expr = std::move(bin);
+        }
+        return expr;
+    }
+
+    std::unique_ptr<Expr> parseBitAnd() {
+        auto expr = parseEquality();
+        while (match({TokenType::AMP})) {
             std::string op = previous().value;
             auto right = parseEquality();
             auto bin = std::make_unique<BinaryExpr>();
@@ -742,8 +801,22 @@ private:
     }
 
     std::unique_ptr<Expr> parseComparison() {
-        auto expr = parseRange();
+        auto expr = parseShift();
         while (match({TokenType::LT, TokenType::LTE, TokenType::GT, TokenType::GTE})) {
+            std::string op = previous().value;
+            auto right = parseShift();
+            auto bin = std::make_unique<BinaryExpr>();
+            bin->op = op;
+            bin->left = std::move(expr);
+            bin->right = std::move(right);
+            expr = std::move(bin);
+        }
+        return expr;
+    }
+
+    std::unique_ptr<Expr> parseShift() {
+        auto expr = parseRange();
+        while (match({TokenType::SHL, TokenType::SHR})) {
             std::string op = previous().value;
             auto right = parseRange();
             auto bin = std::make_unique<BinaryExpr>();
@@ -784,7 +857,7 @@ private:
     }
 
     std::unique_ptr<Expr> parseUnary() {
-        if (match({TokenType::BANG, TokenType::MINUS})) {
+        if (match({TokenType::BANG, TokenType::MINUS, TokenType::TILDE})) {
             std::string op = previous().value;
             auto right = parseUnary();
             auto un = std::make_unique<UnaryExpr>();

@@ -227,6 +227,7 @@ private:
         if (auto sie = dynamic_cast<SetIndexExpr*>(expr)) return supportsExpr(sie->object.get()) && supportsExpr(sie->index.get()) && supportsExpr(sie->value.get());
         if (auto ie = dynamic_cast<IndexExpr*>(expr)) return supportsExpr(ie->target.get()) && supportsExpr(ie->index.get());
         if (auto nce = dynamic_cast<NullCoalesceExpr*>(expr)) return supportsExpr(nce->left.get()) && supportsExpr(nce->right.get());
+        if (auto te = dynamic_cast<TernaryExpr*>(expr)) return supportsExpr(te->condition.get()) && supportsExpr(te->thenExpr.get()) && supportsExpr(te->elseExpr.get());
         if (auto oce = dynamic_cast<OptionalChainExpr*>(expr)) return supportsExpr(oce->object.get()) && supportsExpr(oce->index.get());
         if (auto tle = dynamic_cast<TemplateLiteralExpr*>(expr)) {
             for (const auto& e : tle->exprs) if (!supportsExpr(e.get())) return false;
@@ -266,11 +267,19 @@ private:
             name.rfind("struct.", 0) == 0 ||
             name.rfind("ffi.", 0) == 0 ||
             name.rfind("wasm.", 0) == 0 ||
-            name.rfind("arena.", 0) == 0) {
+            name.rfind("arena.", 0) == 0 ||
+            name.rfind("mutex.", 0) == 0 ||
+            name.rfind("io.", 0) == 0) {
             return true;
         }
         return name == "print" ||
             name == "println" ||
+            name == "write" ||
+            name == "eprint" ||
+            name == "eprintln" ||
+            name == "input" ||
+            name == "readline" ||
+            name == "stdin_read" ||
             name == "str" ||
             name == "to_string" ||
             name == "num" ||
@@ -297,6 +306,36 @@ private:
             name == "char_code" ||
             name == "char_from" ||
             name == "char" ||
+            name == "keys" ||
+            name == "values" ||
+            name == "entries" ||
+            name == "has_key" ||
+            name == "delete_key" ||
+            name == "merge" ||
+            name == "sort" ||
+            name == "reverse" ||
+            name == "index_of" ||
+            name == "shift" ||
+            name == "unshift" ||
+            name == "unique" ||
+            name == "flat" ||
+            name == "zip" ||
+            name == "enumerate" ||
+            name == "sum" ||
+            name == "chars" ||
+            name == "parse_int" ||
+            name == "parse_float" ||
+            name == "pad_start" ||
+            name == "pad_end" ||
+            name == "trim_start" ||
+            name == "trim_end" ||
+            name == "last_index_of" ||
+            name == "to_fixed" ||
+            name == "sign" ||
+            name == "trunc" ||
+            name == "cbrt" ||
+            name == "is_nan" ||
+            name == "is_inf" ||
             name == "floor" ||
             name == "ceil" ||
             name == "round" ||
@@ -968,6 +1007,7 @@ private:
             compileExpr(unary->right.get(), function, scope);
             if (unary->op == "-") emit(function, OpCode::Negate);
             else if (unary->op == "!") emit(function, OpCode::Not);
+            else if (unary->op == "~") emit(function, OpCode::BitNot);
             else throw std::runtime_error("Unsupported unary operator for VM: " + unary->op);
             return;
         }
@@ -1014,6 +1054,11 @@ private:
             else if (binary->op == ">=") emit(function, OpCode::GreaterEqual);
             else if (binary->op == "<") emit(function, OpCode::Less);
             else if (binary->op == "<=") emit(function, OpCode::LessEqual);
+            else if (binary->op == "&") emit(function, OpCode::BitAnd);
+            else if (binary->op == "|") emit(function, OpCode::BitOr);
+            else if (binary->op == "^") emit(function, OpCode::BitXor);
+            else if (binary->op == "<<") emit(function, OpCode::Shl);
+            else if (binary->op == ">>") emit(function, OpCode::Shr);
             else throw std::runtime_error("Unsupported binary operator for VM: " + binary->op);
             return;
         }
@@ -1112,6 +1157,11 @@ private:
             else if (compAssign->op == "*") emit(function, OpCode::Multiply);
             else if (compAssign->op == "/") emit(function, OpCode::Divide);
             else if (compAssign->op == "%") emit(function, OpCode::Modulo);
+            else if (compAssign->op == "&") emit(function, OpCode::BitAnd);
+            else if (compAssign->op == "|") emit(function, OpCode::BitOr);
+            else if (compAssign->op == "^") emit(function, OpCode::BitXor);
+            else if (compAssign->op == "<<") emit(function, OpCode::Shl);
+            else if (compAssign->op == ">>") emit(function, OpCode::Shr);
 
             if (const auto local = localSlot(scope, compAssign->name)) {
                 emit(function, OpCode::SetLocal, *local);
@@ -1206,6 +1256,19 @@ private:
             compileExpr(nc->right.get(), function, scope);
             int afterRight = static_cast<int>(function.code.size());
             function.code[jmpIdx].b = afterRight;
+            return;
+        }
+
+        if (auto tern = dynamic_cast<TernaryExpr*>(expr)) {
+            compileExpr(tern->condition.get(), function, scope);
+            const int jumpIfFalse = emitPlaceholder(function, OpCode::JumpIfFalse);
+            emit(function, OpCode::Pop);
+            compileExpr(tern->thenExpr.get(), function, scope);
+            const int jumpOverElse = emitPlaceholder(function, OpCode::Jump);
+            patchJump(function, jumpIfFalse, static_cast<int>(function.code.size()));
+            emit(function, OpCode::Pop);
+            compileExpr(tern->elseExpr.get(), function, scope);
+            patchJump(function, jumpOverElse, static_cast<int>(function.code.size()));
             return;
         }
 

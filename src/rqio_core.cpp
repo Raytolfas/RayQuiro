@@ -22,7 +22,7 @@
 #endif
 
 namespace {
-constexpr const char* kRqioCoreVersion = "1.4.0";
+constexpr const char* kRqioCoreVersion = "1.5.0";
 
 std::string make_error_message(const std::exception& error) {
     return std::string("[RayQuiroCore] ") + error.what();

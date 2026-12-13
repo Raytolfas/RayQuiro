@@ -34,7 +34,7 @@
 #endif
 
 namespace {
-const char* kRayQuiroVersion = "1.4";
+const char* kRayQuiroVersion = "1.5";
 
 std::string rebuildCommandLine(int argc, char* argv[]) {
     std::string cmd;
@@ -309,7 +309,7 @@ void createStarterProject(const std::filesystem::path& requestedRoot) {
         writeTextFile(
             mainFile,
             "fn main() {\n"
-            "    println(\"Welcome to RayQuiro 1.4!\");\n"
+            "    println(\"Welcome to RayQuiro 1.5!\");\n"
             "    println(\"Project: " + projectName + "\");\n"
             "}\n\n"
             "main();\n");
@@ -620,7 +620,7 @@ CliOptions parseArguments(int argc, char* argv[]) {
             continue;
         }
         if (arg == "--legacy") {
-            Log::warn("--legacy interpreter is deprecated in RayQuiro 1.4; running on Bytecode VM.");
+            Log::warn("--legacy interpreter is deprecated in RayQuiro 1.5; running on Bytecode VM.");
             continue;
         }
         if (arg == "--watch" || arg == "-w") {

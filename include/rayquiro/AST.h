@@ -118,6 +118,12 @@ struct SliceExpr : public Expr {
     std::unique_ptr<Expr> end;
 };
 
+struct TernaryExpr : public Expr {
+    std::unique_ptr<Expr> condition;
+    std::unique_ptr<Expr> thenExpr;
+    std::unique_ptr<Expr> elseExpr;
+};
+
 struct Stmt {
     virtual ~Stmt() = default;
     int line = 0;

@@ -266,12 +266,19 @@ public:
                 continue;
             }
 
+            if (c == '<' && peekNext() == '<' && pos + 2 < src.size() && src[pos + 2] == '=') { advance(); advance(); advance(); addToken(tokens, TokenType::SHL_EQUALS, "<<=", startLine, startCol); continue; }
+            if (c == '>' && peekNext() == '>' && pos + 2 < src.size() && src[pos + 2] == '=') { advance(); advance(); advance(); addToken(tokens, TokenType::SHR_EQUALS, ">>=", startLine, startCol); continue; }
+            if (c == '<' && peekNext() == '<') { advance(); advance(); addToken(tokens, TokenType::SHL, "<<", startLine, startCol); continue; }
+            if (c == '>' && peekNext() == '>') { advance(); advance(); addToken(tokens, TokenType::SHR, ">>", startLine, startCol); continue; }
             if (c == '=' && peekNext() == '=') { advance(); advance(); addToken(tokens, TokenType::EQUAL_EQUAL, "==", startLine, startCol); continue; }
             if (c == '!' && peekNext() == '=') { advance(); advance(); addToken(tokens, TokenType::BANG_EQUAL, "!=", startLine, startCol); continue; }
             if (c == '<' && peekNext() == '=') { advance(); advance(); addToken(tokens, TokenType::LTE, "<=", startLine, startCol); continue; }
             if (c == '>' && peekNext() == '=') { advance(); advance(); addToken(tokens, TokenType::GTE, ">=", startLine, startCol); continue; }
             if (c == '&' && peekNext() == '&') { advance(); advance(); addToken(tokens, TokenType::AND_AND, "&&", startLine, startCol); continue; }
             if (c == '|' && peekNext() == '|') { advance(); advance(); addToken(tokens, TokenType::OR_OR, "||", startLine, startCol); continue; }
+            if (c == '&' && peekNext() == '=') { advance(); advance(); addToken(tokens, TokenType::AMP_EQUALS, "&=", startLine, startCol); continue; }
+            if (c == '|' && peekNext() == '=') { advance(); advance(); addToken(tokens, TokenType::PIPE_EQUALS, "|=", startLine, startCol); continue; }
+            if (c == '^' && peekNext() == '=') { advance(); advance(); addToken(tokens, TokenType::CARET_EQUALS, "^=", startLine, startCol); continue; }
             if (c == '+' && peekNext() == '+') { advance(); advance(); addToken(tokens, TokenType::PLUS_PLUS, "++", startLine, startCol); continue; }
             if (c == '-' && peekNext() == '-') { advance(); advance(); addToken(tokens, TokenType::MINUS_MINUS, "--", startLine, startCol); continue; }
             if (c == '+' && peekNext() == '=') { advance(); advance(); addToken(tokens, TokenType::PLUS_EQUALS, "+=", startLine, startCol); continue; }
@@ -285,6 +292,10 @@ public:
             if (c == '*') { advance(); addToken(tokens, TokenType::STAR, "*", startLine, startCol); continue; }
             if (c == '/') { advance(); addToken(tokens, TokenType::SLASH, "/", startLine, startCol); continue; }
             if (c == '%') { advance(); addToken(tokens, TokenType::PERCENT, "%", startLine, startCol); continue; }
+            if (c == '&') { advance(); addToken(tokens, TokenType::AMP, "&", startLine, startCol); continue; }
+            if (c == '|') { advance(); addToken(tokens, TokenType::PIPE, "|", startLine, startCol); continue; }
+            if (c == '^') { advance(); addToken(tokens, TokenType::CARET, "^", startLine, startCol); continue; }
+            if (c == '~') { advance(); addToken(tokens, TokenType::TILDE, "~", startLine, startCol); continue; }
             if (c == '!') { advance(); addToken(tokens, TokenType::BANG, "!", startLine, startCol); continue; }
             if (c == '<') { advance(); addToken(tokens, TokenType::LT, "<", startLine, startCol); continue; }
             if (c == '>') { advance(); addToken(tokens, TokenType::GT, ">", startLine, startCol); continue; }
