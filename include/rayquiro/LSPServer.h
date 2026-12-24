@@ -1008,7 +1008,7 @@ public:
 
                 dap::json serverInfo;
                 serverInfo["name"] = "rayquiro-lsp";
-                serverInfo["version"] = "1.5.0";
+                serverInfo["version"] = "1.6.0";
                 result["serverInfo"] = serverInfo;
 
                 sendResponse(id, result);

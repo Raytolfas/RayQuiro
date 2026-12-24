@@ -24,13 +24,14 @@ struct RTVec3 {
 };
 
 #include "RaylibRenderBackend.h"
-#include "VulkanRenderBackend.h"
 
 #if !RAYQUIRO_HAS_RAYLIB
 namespace rte {
 inline RTBackendState backendState = {};
 }
 #endif
+
+#include "VulkanRenderBackend.h"
 
 inline void rt_init(int width, int height, const char* title) {
     switch (rte::backendState.requestedKind) {

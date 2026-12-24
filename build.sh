@@ -90,6 +90,50 @@ if [ "$OS" = Darwin ]; then
 else
     command -v strip >/dev/null 2>&1 && strip "$CORE_OUTPUT" 2>/dev/null || true
 fi
+
+if [ "$OS" = Darwin ]; then
+    LITE_LIBS='-pthread -lm'
+    MOD_EXT='.dylib'
+    WEB_LIBS='-pthread'
+else
+    LITE_LIBS='-lpthread -lm -ldl'
+    MOD_EXT='.so'
+    WEB_LIBS='-lpthread'
+fi
+
+echo "Building rqio-lite..."
+$CXX $COMMON_CXX_FLAGS $LINK_FLAGS \
+    -DRQIO_LITE -Iinclude/rayquiro \
+    src/main.cpp $LITE_LIBS -o rqio-lite
+echo "Built rqio-lite"
+if [ "$OS" = Darwin ]; then
+    command -v strip >/dev/null 2>&1 && strip -x rqio-lite 2>/dev/null || true
+else
+    command -v strip >/dev/null 2>&1 && strip rqio-lite 2>/dev/null || true
+fi
+
+mkdir -p modules
+for MOD_NAME in web app ui engine; do
+    MOD_SRC="src/modules/${MOD_NAME}_module.cpp"
+    MOD_OUT="modules/${MOD_NAME}${MOD_EXT}"
+    echo "Building $MOD_OUT..."
+    if [ "$MOD_NAME" = "web" ]; then
+        $CXX $COMMON_CXX_FLAGS $LINK_FLAGS -shared -fPIC \
+            -DRQIO_STANDALONE_MODULE -Iinclude/rayquiro \
+            "$MOD_SRC" $WEB_LIBS -o "$MOD_OUT"
+    else
+        $CXX $COMMON_CXX_FLAGS $LINK_FLAGS -shared -fPIC \
+            -DRQIO_STANDALONE_MODULE -Iinclude/rayquiro -Ithird_party/raylib/src \
+            "$MOD_SRC" "${RAYLIB_OBJECTS[@]}" $PLAT_LIBS -o "$MOD_OUT"
+    fi
+    if [ "$OS" = Darwin ]; then
+        command -v strip >/dev/null 2>&1 && strip -x "$MOD_OUT" 2>/dev/null || true
+    else
+        command -v strip >/dev/null 2>&1 && strip "$MOD_OUT" 2>/dev/null || true
+    fi
+    echo "Built $MOD_OUT"
+done
+
 rm -rf "$CACHE_DIR"
 rmdir .cache 2>/dev/null || true
 echo "Done."

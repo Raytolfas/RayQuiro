@@ -35,12 +35,19 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 #include "Bytecode.h"
+#ifndef RQIO_LITE
 #include "Framework.h"
+#endif
 
 #include "BuiltinModules.h"
+#include "UserPaths.h"
 #include "WasmSandbox.h"
 #include "Arena.h"
 
@@ -830,6 +837,96 @@ private:
     static inline std::mutex vmMutexRegistryLock_;
     static inline std::atomic<int64_t> vmMutexCounter_{0};
 
+#ifdef RQIO_LITE
+    struct VMDynamicModule {
+        void* handle = nullptr;
+        RayQuiroModuleInvoke invoke = nullptr;
+        RayQuiroModuleFree freeMemory = nullptr;
+    };
+
+    static inline std::unordered_map<std::string, VMDynamicModule> vmDynamicModules_;
+    static inline std::mutex vmDynamicModulesLock_;
+
+    static std::string vmModuleExt() {
+#ifdef _WIN32
+        return ".dll";
+#elif defined(__APPLE__)
+        return ".dylib";
+#else
+        return ".so";
+#endif
+    }
+
+    static std::filesystem::path vmExeDir() {
+#ifdef _WIN32
+        char buf[MAX_PATH] = {0};
+        DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+        if (len > 0) return std::filesystem::path(std::string(buf, len)).parent_path();
+#elif defined(__APPLE__)
+        uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size);
+        std::string buf(size, '\0');
+        if (_NSGetExecutablePath(buf.data(), &size) == 0) return std::filesystem::path(buf.c_str()).parent_path();
+#else
+        char buf[4096] = {0};
+        ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (len > 0) return std::filesystem::path(std::string(buf, static_cast<size_t>(len))).parent_path();
+#endif
+        return std::filesystem::current_path();
+    }
+
+    static VMDynamicModule& loadVMDynamicModule(const std::string& modName) {
+        std::lock_guard<std::mutex> lock(vmDynamicModulesLock_);
+        auto cached = vmDynamicModules_.find(modName);
+        if (cached != vmDynamicModules_.end()) return cached->second;
+
+        const std::string filename = modName + vmModuleExt();
+        const std::filesystem::path exeDir = vmExeDir();
+        const std::filesystem::path cwd = std::filesystem::current_path();
+        const std::vector<std::filesystem::path> candidates = {
+            exeDir / filename,
+            exeDir / "modules" / filename,
+            cwd / filename,
+            cwd / "modules" / filename,
+            cwd / ".rq_modules" / "native" / filename,
+            RayQuiroUserPaths::rqioHome() / "modules" / filename,
+            RayQuiroUserPaths::systemModulesRoot() / filename
+        };
+
+        VMDynamicModule mod;
+        std::filesystem::path loadedFrom;
+        for (const auto& cand : candidates) {
+            if (!std::filesystem::exists(cand) || !std::filesystem::is_regular_file(cand)) continue;
+#ifdef _WIN32
+            HMODULE h = LoadLibraryA(cand.string().c_str());
+            mod.handle = reinterpret_cast<void*>(h);
+#else
+            mod.handle = dlopen(cand.string().c_str(), RTLD_NOW);
+#endif
+            if (mod.handle != nullptr) {
+                loadedFrom = cand;
+                break;
+            }
+        }
+        if (mod.handle == nullptr) {
+            throw std::runtime_error("Module '" + modName + "' is not bundled in rqio-lite. Place '" + filename + "' next to rqio or in modules/.");
+        }
+#ifdef _WIN32
+        HMODULE h = reinterpret_cast<HMODULE>(mod.handle);
+        mod.invoke = reinterpret_cast<RayQuiroModuleInvoke>(GetProcAddress(h, "rqm_invoke"));
+        mod.freeMemory = reinterpret_cast<RayQuiroModuleFree>(GetProcAddress(h, "rqm_free"));
+#else
+        mod.invoke = reinterpret_cast<RayQuiroModuleInvoke>(dlsym(mod.handle, "rqm_invoke"));
+        mod.freeMemory = reinterpret_cast<RayQuiroModuleFree>(dlsym(mod.handle, "rqm_free"));
+#endif
+        if (mod.invoke == nullptr || mod.freeMemory == nullptr) {
+            throw std::runtime_error("Module '" + loadedFrom.string() + "' is missing rqm_invoke/rqm_free exports.");
+        }
+        vmDynamicModules_[modName] = mod;
+        return vmDynamicModules_[modName];
+    }
+#endif
+
     static std::shared_ptr<VMRawBuffer> getVMBuffer(int64_t id) {
         std::lock_guard<std::mutex> lock(vmBufferRegistryMutex_);
         auto it = vmBufferRegistry_.find(id);
@@ -887,6 +984,13 @@ public:
             char* resultJson = nullptr;
             char* errorMsg = nullptr;
             int code = 1;
+#ifdef RQIO_LITE
+            VMDynamicModule& mod = loadVMDynamicModule(modName);
+            code = mod.invoke(fnName.c_str(), payload.c_str(), &resultJson, &errorMsg);
+            std::string resStr = resultJson ? std::string(resultJson) : "null";
+            if (resultJson) mod.freeMemory(resultJson);
+            if (errorMsg) mod.freeMemory(errorMsg);
+#else
             if (modName == "engine") code = rqm_builtin_engine_invoke(fnName.c_str(), payload.c_str(), &resultJson, &errorMsg);
             else if (modName == "ui") code = rqm_builtin_ui_invoke(fnName.c_str(), payload.c_str(), &resultJson, &errorMsg);
             else if (modName == "app") code = rqm_builtin_app_invoke(fnName.c_str(), payload.c_str(), &resultJson, &errorMsg);
@@ -895,6 +999,7 @@ public:
             std::string resStr = resultJson ? std::string(resultJson) : "null";
             if (resultJson) rqm_builtin_free(resultJson);
             if (errorMsg) rqm_builtin_free(errorMsg);
+#endif
 
             if (code == 0) {
                 size_t p = 0;
@@ -3213,6 +3318,7 @@ public:
             return VMValue(res);
         }
 
+#ifndef RQIO_LITE
         if (name == "app.init") {
             const std::string title = args.size() > 0 ? toString(args[0]) : "RayQuiro";
             const int width = args.size() > 1 ? static_cast<int>(toNumber(args[1])) : 900;
@@ -3287,6 +3393,7 @@ public:
             if (!args.empty()) RayQuiroApp::instance().set_theme(toString(args[0]));
             return VMValue();
         }
+#endif
 
         return std::nullopt;
     }

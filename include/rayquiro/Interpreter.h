@@ -59,8 +59,10 @@ extern "C" int connect(SOCKET s, const struct sockaddr* name, int namelen);
 #undef DrawTextEx
 #undef LoadImage
 #undef PlaySound
+#ifndef RQIO_LITE
 #include "Framework.h"
 #include "ModernUI.h"
+#endif
 #else
 #include <dlfcn.h>
 #include <arpa/inet.h>
@@ -502,8 +504,10 @@ private:
     EngineMode engineMode_ = EngineMode::Editor;
     Value sceneSnapshot_;
 #ifdef _WIN32
+#ifndef RQIO_LITE
     RayQuiroApp appRuntime_;
     RayQuiroModernUI uiRuntime_;
+#endif
 #endif
 
     using DebugHook = std::function<void(const std::string& filePath, int line)>;
@@ -4720,17 +4724,23 @@ private:
     std::vector<std::filesystem::path> native_module_candidates(const std::string& name) const {
         const std::string filename = name + native_module_extension();
         return {
-            projectRoot_ / ".rq_modules" / "native" / filename,
+            executablePath_.parent_path() / filename,
             executablePath_.parent_path() / "modules" / filename,
+            std::filesystem::current_path() / filename,
+            std::filesystem::current_path() / "modules" / filename,
+            projectRoot_ / ".rq_modules" / "native" / filename,
+            RayQuiroUserPaths::rqioHome() / "modules" / filename,
             RayQuiroUserPaths::modulesRoot() / filename,
             RayQuiroUserPaths::systemModulesRoot() / filename
         };
     }
 
     bool hasNativeModule(const std::string& name) const {
+#ifndef RQIO_LITE
         if (name == "web" || name == "app" || name == "ui" || name == "engine" || name == "raytolfas.engine" || name == "rayquiro.engine") {
             return true;
         }
+#endif
         for (const auto& candidate : native_module_candidates(name)) {
             if (std::filesystem::exists(candidate) && std::filesystem::is_regular_file(candidate)) {
                 return true;
@@ -4745,6 +4755,7 @@ private:
             return cached->second;
         }
 
+#ifndef RQIO_LITE
         if (moduleName == "web" || moduleName == "app" || moduleName == "ui" || moduleName == "engine" || moduleName == "raytolfas.engine" || moduleName == "rayquiro.engine") {
             NativeModule module;
             module.handle = nullptr;
@@ -4756,6 +4767,7 @@ private:
             nativeModules_[moduleName] = module;
             return nativeModules_[moduleName];
         }
+#endif
 
         NativeModule module;
         std::filesystem::path loadedFrom;
@@ -5743,7 +5755,7 @@ private:
     }
 
     Value builtin_app_init(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string title = args.size() > 0 ? to_string(args[0]) : "RayQuiro";
         const int width = args.size() > 1 ? static_cast<int>(to_number(args[1])) : 900;
         const int height = args.size() > 2 ? static_cast<int>(to_number(args[2])) : 600;
@@ -5756,7 +5768,7 @@ private:
     }
 
     Value builtin_app_run(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         (void)args;
         RayQuiroApp::instance().run();
         return Value();
@@ -5767,7 +5779,7 @@ private:
     }
 
     Value builtin_app_button(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string txt = args.size() > 0 ? to_string(args[0]) : "Button";
         const int x = args.size() > 1 ? static_cast<int>(to_number(args[1])) : -1;
         const int y = args.size() > 2 ? static_cast<int>(to_number(args[2])) : -1;
@@ -5782,7 +5794,7 @@ private:
     }
 
     Value builtin_app_text(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string txt = args.size() > 0 ? to_string(args[0]) : "";
         const int x = args.size() > 1 ? static_cast<int>(to_number(args[1])) : -1;
         const int y = args.size() > 2 ? static_cast<int>(to_number(args[2])) : -1;
@@ -5797,7 +5809,7 @@ private:
     }
 
     Value builtin_app_input(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string ph = args.size() > 0 ? to_string(args[0]) : "";
         const int x = args.size() > 1 ? static_cast<int>(to_number(args[1])) : -1;
         const int y = args.size() > 2 ? static_cast<int>(to_number(args[2])) : -1;
@@ -5812,7 +5824,7 @@ private:
     }
 
     Value builtin_app_checkbox(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string lbl = args.size() > 0 ? to_string(args[0]) : "";
         const bool chk = args.size() > 1 ? truthy(args[1]) : false;
         const int x = args.size() > 2 ? static_cast<int>(to_number(args[2])) : -1;
@@ -5828,7 +5840,7 @@ private:
     }
 
     Value builtin_app_style(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         if (!args.empty()) RayQuiroApp::instance().set_style(to_string(args[0]));
         return Value();
 #else
@@ -5838,7 +5850,7 @@ private:
     }
 
     Value builtin_app_theme(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         if (!args.empty()) RayQuiroApp::instance().set_theme(to_string(args[0]));
         return Value();
 #else
@@ -5848,7 +5860,7 @@ private:
     }
 
     Value builtin_app_close(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         (void)args;
         RayQuiroApp::instance().close();
         return Value();
@@ -5859,7 +5871,7 @@ private:
     }
 
     static Value builtin_app_msg(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string title = args.size() > 0 ? to_string(args[0]) : "RayQuiro";
         const std::string text = args.size() > 1 ? to_string(args[1]) : "";
         RayQuiroApp::show_message(title, text);
@@ -5871,7 +5883,7 @@ private:
     }
 
     Value builtin_ui_init(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string title = args.size() > 0 ? to_string(args[0]) : "RayQuiro";
         const int width = args.size() > 1 ? static_cast<int>(to_number(args[1])) : 920;
         const int height = args.size() > 2 ? static_cast<int>(to_number(args[2])) : 620;
@@ -5884,7 +5896,7 @@ private:
     }
 
     Value builtin_ui_style(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         if (!args.empty()) {
             const std::string s = to_string(args[0]);
             RayQuiroApp::instance().set_style(s);
@@ -5898,7 +5910,7 @@ private:
     }
 
     Value builtin_ui_theme(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         if (!args.empty()) {
             const std::string t = to_string(args[0]);
             RayQuiroApp::instance().set_theme(t);
@@ -5911,7 +5923,7 @@ private:
     }
 
     Value builtin_ui_hero(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string title = args.size() > 0 ? to_string(args[0]) : "RayQuiro";
         const std::string subtitle = args.size() > 1 ? to_string(args[1]) : "";
         uiRuntime_.hero(title, subtitle);
@@ -5923,7 +5935,7 @@ private:
     }
 
     Value builtin_ui_status(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string title = args.size() > 0 ? to_string(args[0]) : "";
         const std::string body = args.size() > 1 ? to_string(args[1]) : "";
         uiRuntime_.status(title, body);
@@ -5935,7 +5947,7 @@ private:
     }
 
     Value builtin_ui_info(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string label = args.size() > 0 ? to_string(args[0]) : "";
         const std::string value = args.size() > 1 ? to_string(args[1]) : "";
         uiRuntime_.info(label, value);
@@ -5947,7 +5959,7 @@ private:
     }
 
     Value builtin_ui_text(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         const std::string text = args.size() > 0 ? to_string(args[0]) : "";
         const std::string role = args.size() > 1 ? to_string(args[1]) : "body";
         uiRuntime_.text(text, role);
@@ -5959,7 +5971,7 @@ private:
     }
 
     Value builtin_ui_action(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         if (args.size() < 2) return Value();
         const std::string variant = args.size() > 2 ? to_string(args[2]) : "primary";
         uiRuntime_.action(to_string(args[0]), to_string(args[1]), variant);
@@ -5971,7 +5983,7 @@ private:
     }
 
     Value builtin_ui_run(const std::vector<Value>& args) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         (void)args;
         return Value(uiRuntime_.run());
 #else
@@ -5981,7 +5993,7 @@ private:
     }
 
     Value builtin_ui_render(const std::vector<Value>& args, const std::shared_ptr<Environment>& env) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RQIO_LITE)
         if (args.empty()) return Value();
         uiRuntime_.init("RayQuiro Form", 720, 560);
         std::unordered_map<std::string, Value> callbacks;

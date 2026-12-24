@@ -34,7 +34,7 @@
 #endif
 
 namespace {
-const char* kRayQuiroVersion = "1.5";
+const char* kRayQuiroVersion = "1.6";
 
 std::string rebuildCommandLine(int argc, char* argv[]) {
     std::string cmd;
@@ -1119,7 +1119,11 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (cliOptions.mode == CliMode::Version) {
+#ifdef RQIO_LITE
+            std::cout << "RayQuiro " << kRayQuiroVersion << " (lite)" << std::endl;
+#else
             std::cout << "RayQuiro " << kRayQuiroVersion << std::endl;
+#endif
             return 0;
         }
         if (cliOptions.mode == CliMode::Init) {

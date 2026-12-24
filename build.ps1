@@ -299,6 +299,61 @@ if ($exitCode -ne 0) {
 
 Invoke-OptionalStrip $coreOutput
 
+$liteOutput = if ($targetIsWindows) { "rqio-lite.exe" } else { "rqio-lite" }
+$liteLibs = if ($targetIsWindows) { @("-lws2_32", "-ladvapi32", "-luser32", "-lgdi32") } elseif ($targetIsMacOS) { @("-pthread", "-lm") } else { @("-lpthread", "-lm", "-ldl") }
+$liteArgs = @(
+    "src/main.cpp",
+    "-DRQIO_LITE",
+    "-Iinclude/rayquiro",
+    "-std=c++17"
+) + $commonNativeCompileFlags + $commonNativeLinkFlags
+if ($resourceObject) {
+    $liteArgs += $resourceObject
+}
+$liteArgs += @("-o", $liteOutput) + $liteLibs
+
+$exitCode = Invoke-Compiler $cxxCompiler $liteArgs
+if ($exitCode -ne 0) {
+    exit $exitCode
+}
+Invoke-OptionalStrip $liteOutput
+Write-Host "Built $liteOutput"
+
+$moduleExt = if ($targetIsWindows) { ".dll" } elseif ($targetIsMacOS) { ".dylib" } else { ".so" }
+New-Item -ItemType Directory -Force -Path "modules" | Out-Null
+$moduleDefs = @(
+    @{ Name = "web"; Source = "src/modules/web_module.cpp"; UsesRaylib = $false },
+    @{ Name = "app"; Source = "src/modules/app_module.cpp"; UsesRaylib = $true },
+    @{ Name = "ui"; Source = "src/modules/ui_module.cpp"; UsesRaylib = $true },
+    @{ Name = "engine"; Source = "src/modules/engine_module.cpp"; UsesRaylib = $true }
+)
+foreach ($mod in $moduleDefs) {
+    $modOut = Join-Path "modules" ($mod.Name + $moduleExt)
+    $modArgs = @(
+        $mod.Source,
+        "-DRQIO_STANDALONE_MODULE",
+        "-Iinclude/rayquiro",
+        "-Ithird_party/raylib/src",
+        "-std=c++17",
+        $sharedFlag
+    ) + $commonNativeCompileFlags + $commonNativeLinkFlags
+    if ($mod.UsesRaylib) {
+        $modArgs += $raylibObjects
+        $modArgs += $platformLibs
+    } elseif ($targetIsWindows) {
+        $modArgs += @("-lws2_32")
+    } elseif (-not $targetIsMacOS) {
+        $modArgs += @("-lpthread")
+    }
+    $modArgs += @("-o", $modOut)
+    $exitCode = Invoke-Compiler $cxxCompiler $modArgs
+    if ($exitCode -ne 0) {
+        exit $exitCode
+    }
+    Invoke-OptionalStrip $modOut
+    Write-Host "Built $modOut"
+}
+
 Remove-Item -Recurse -Force $raylibObjectRoot -ErrorAction SilentlyContinue
 if ($resourceObject) {
     Remove-Item -Force $resourceObject -ErrorAction SilentlyContinue

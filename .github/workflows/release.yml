@@ -52,6 +52,7 @@ jobs:
           chmod +x ./build.sh
           bash ./build.sh
           ./rqio test
+          ./rqio-lite test
 
       - name: Build and verify (Windows)
         if: runner.os == 'Windows'
@@ -59,20 +60,27 @@ jobs:
         run: |
           ./build.ps1
           ./rqio.exe test
+          ./rqio-lite.exe test
 
       - name: Prepare binaries (Linux)
         if: matrix.target == 'linux-x64'
         run: |
           mkdir -p out
           cp rqio out/rqio
+          cp rqio out/rqio-full-linux-x64
+          cp rqio-lite out/rqio-lite-linux-x64
           cp rqio_core.so out/rqio_core.so
+          cp modules/*.so out/
 
       - name: Prepare binaries (macOS)
         if: matrix.target == 'macos-arm64'
         run: |
           mkdir -p out
           cp rqio out/rqio-macos
+          cp rqio out/rqio-full-macos-arm64
+          cp rqio-lite out/rqio-lite-macos-arm64
           cp rqio_core.dylib out/rqio_core.dylib
+          cp modules/*.dylib out/
 
       - name: Prepare binaries (Windows)
         if: matrix.target == 'windows-x64'
@@ -80,7 +88,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Copy-Item rqio.exe out/rqio.exe
+          Copy-Item rqio.exe out/rqio-full-win-x64.exe
+          Copy-Item rqio-lite.exe out/rqio-lite-win-x64.exe
           Copy-Item rqio_core.dll out/rqio_core.dll
+          Copy-Item modules/*.dll out/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
