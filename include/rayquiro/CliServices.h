@@ -328,7 +328,19 @@ inline std::vector<NativeModulePackage> parseNativeModuleRegistry(const std::str
 inline UpdateManifest parseUpdateManifest(const std::string& json) {
     UpdateManifest manifest;
     manifest.version = findJsonStringValue(json, "version").value_or("");
-    manifest.downloadUrl = findJsonStringValue(json, "download_url").value_or("");
+#ifdef _WIN32
+    manifest.downloadUrl = findJsonStringValue(json, "windows_url").value_or("");
+#elif defined(__APPLE__)
+    manifest.downloadUrl = findJsonStringValue(json, "macos_url").value_or("");
+#else
+    manifest.downloadUrl = findJsonStringValue(json, "linux_url").value_or("");
+#endif
+    if (manifest.downloadUrl.empty()) {
+        manifest.downloadUrl = findJsonStringValue(json, "download_url").value_or("");
+    }
+    if (manifest.downloadUrl.empty()) {
+        manifest.downloadUrl = findJsonStringValue(json, "downloadUrl").value_or("");
+    }
     if (manifest.downloadUrl.empty()) {
         manifest.downloadUrl = findJsonStringValue(json, "asset_url").value_or("");
     }
