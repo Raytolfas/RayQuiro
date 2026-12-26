@@ -67,7 +67,6 @@ jobs:
         run: |
           mkdir -p out
           cp rqio out/rqio
-          cp rqio out/rqio-full-linux-x64
           cp rqio-lite out/rqio-lite-linux-x64
           cp rqio_core.so out/rqio_core.so
           cp modules/*.so out/
@@ -77,7 +76,6 @@ jobs:
         run: |
           mkdir -p out
           cp rqio out/rqio-macos
-          cp rqio out/rqio-full-macos-arm64
           cp rqio-lite out/rqio-lite-macos-arm64
           cp rqio_core.dylib out/rqio_core.dylib
           cp modules/*.dylib out/
@@ -88,7 +86,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Copy-Item rqio.exe out/rqio.exe
-          Copy-Item rqio.exe out/rqio-full-win-x64.exe
           Copy-Item rqio-lite.exe out/rqio-lite-win-x64.exe
           Copy-Item rqio_core.dll out/rqio_core.dll
           Copy-Item modules/*.dll out/
