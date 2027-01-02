@@ -60,15 +60,22 @@ public:
             }
 
             if (c == '/' && peekNext() == '*') {
+                int commentLine = line;
+                int commentCol = col;
                 advance();
                 advance();
+                bool closed = false;
                 while (pos < src.length()) {
                     if (peek() == '*' && peekNext() == '/') {
                         advance();
                         advance();
+                        closed = true;
                         break;
                     }
                     advance();
+                }
+                if (!closed) {
+                    throw std::runtime_error("Unterminated block comment at " + std::to_string(commentLine) + ":" + std::to_string(commentCol));
                 }
                 continue;
             }
@@ -110,12 +117,39 @@ public:
                     }
                     char ch = advance();
                     if (ch == '\\') {
+                        if (pos >= src.size()) {
+                            throw std::runtime_error("Unterminated escape sequence at " + std::to_string(startLine) + ":" + std::to_string(startCol));
+                        }
                         char next = advance();
                         if (next == 'n') res += '\n';
                         else if (next == 't') res += '\t';
+                        else if (next == 'r') res += '\r';
+                        else if (next == '0') res += '\0';
                         else if (next == '"') res += '"';
+                        else if (next == '\'') res += '\'';
                         else if (next == '\\') res += '\\';
-                        else res += next;
+                        else if (next == 'x') {
+                            if (pos + 2 > src.size()) throw std::runtime_error("Invalid \\x escape at " + std::to_string(line) + ":" + std::to_string(col));
+                            std::string hex;
+                            hex += advance();
+                            hex += advance();
+                            res += static_cast<char>(std::stoul(hex, nullptr, 16) & 0xFF);
+                        } else if (next == 'u') {
+                            if (pos + 4 > src.size()) throw std::runtime_error("Invalid \\u escape at " + std::to_string(line) + ":" + std::to_string(col));
+                            std::string hex;
+                            for (int k = 0; k < 4; ++k) hex += advance();
+                            unsigned int cp = static_cast<unsigned int>(std::stoul(hex, nullptr, 16));
+                            if (cp <= 0x7F) {
+                                res += static_cast<char>(cp);
+                            } else if (cp <= 0x7FF) {
+                                res += static_cast<char>(0xC0 | (cp >> 6));
+                                res += static_cast<char>(0x80 | (cp & 0x3F));
+                            } else {
+                                res += static_cast<char>(0xE0 | (cp >> 12));
+                                res += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                                res += static_cast<char>(0x80 | (cp & 0x3F));
+                            }
+                        } else res += next;
                     } else {
                         res += ch;
                     }
@@ -142,6 +176,11 @@ public:
                     if (ch == '\\' && pos < src.size()) {
                         char next = advance();
                         if (next == quote) raw += quote;
+                        else if (next == 'n') raw += '\n';
+                        else if (next == 't') raw += '\t';
+                        else if (next == 'r') raw += '\r';
+                        else if (next == '0') raw += '\0';
+                        else if (next == '\\') raw += '\\';
                         else if (next == '{') raw += '{';
                         else if (next == '}') raw += '}';
                         else {
@@ -151,11 +190,35 @@ public:
                     } else if (ch == '{') {
                         raw += "${";
                         int depth = 1;
+                        bool inInnerStr = false;
+                        char innerQuote = '\0';
                         while (pos < src.size() && depth > 0) {
                             char ech = advance();
-                            if (ech == '{') depth++;
-                            else if (ech == '}') depth--;
-                            if (depth > 0) raw += ech;
+                            if (inInnerStr) {
+                                raw += ech;
+                                if (ech == '\\' && pos < src.size()) {
+                                    raw += advance();
+                                } else if (ech == innerQuote) {
+                                    inInnerStr = false;
+                                }
+                                continue;
+                            }
+                            if (ech == '"' || ech == '\'') {
+                                inInnerStr = true;
+                                innerQuote = ech;
+                                raw += ech;
+                            } else if (ech == '{') {
+                                depth++;
+                                raw += ech;
+                            } else if (ech == '}') {
+                                depth--;
+                                if (depth > 0) raw += ech;
+                            } else {
+                                raw += ech;
+                            }
+                        }
+                        if (depth != 0) {
+                            throw std::runtime_error("Unterminated f-string interpolation at " + std::to_string(startLine) + ":" + std::to_string(startCol));
                         }
                         raw += "}";
                     } else {
@@ -171,10 +234,50 @@ public:
 
             if (std::isdigit(static_cast<unsigned char>(c))) {
                 std::string n;
-                while (std::isdigit(static_cast<unsigned char>(peek()))) n += advance();
+                if (c == '0' && (peekNext() == 'x' || peekNext() == 'X' || peekNext() == 'b' || peekNext() == 'B' || peekNext() == 'o' || peekNext() == 'O')) {
+                    advance();
+                    char baseChar = static_cast<char>(std::tolower(static_cast<unsigned char>(advance())));
+                    int base = (baseChar == 'x') ? 16 : (baseChar == 'b' ? 2 : 8);
+                    std::string digits;
+                    while (pos < src.size()) {
+                        char ch = peek();
+                        if (ch == '_') { advance(); continue; }
+                        bool valid = (base == 16 && std::isxdigit(static_cast<unsigned char>(ch))) ||
+                                     (base == 2 && (ch == '0' || ch == '1')) ||
+                                     (base == 8 && ch >= '0' && ch <= '7');
+                        if (!valid) break;
+                        digits += advance();
+                    }
+                    if (digits.empty()) {
+                        throw std::runtime_error("Invalid numeric literal at " + std::to_string(startLine) + ":" + std::to_string(startCol));
+                    }
+                    unsigned long long parsedVal = std::stoull(digits, nullptr, base);
+                    addToken(tokens, TokenType::NUMBER, std::to_string(parsedVal), startLine, startCol);
+                    continue;
+                }
+                while (std::isdigit(static_cast<unsigned char>(peek())) || peek() == '_') {
+                    char ch = advance();
+                    if (ch != '_') n += ch;
+                }
                 if (peek() == '.' && std::isdigit(static_cast<unsigned char>(peekNext()))) {
                     n += advance();
-                    while (std::isdigit(static_cast<unsigned char>(peek()))) n += advance();
+                    while (std::isdigit(static_cast<unsigned char>(peek())) || peek() == '_') {
+                        char ch = advance();
+                        if (ch != '_') n += ch;
+                    }
+                }
+                if (peek() == 'e' || peek() == 'E') {
+                    char nextCh = peekNext();
+                    size_t look = pos + 1;
+                    if (nextCh == '+' || nextCh == '-') ++look;
+                    if (look < src.size() && std::isdigit(static_cast<unsigned char>(src[look]))) {
+                        n += advance();
+                        if (peek() == '+' || peek() == '-') n += advance();
+                        while (std::isdigit(static_cast<unsigned char>(peek())) || peek() == '_') {
+                            char ch = advance();
+                            if (ch != '_') n += ch;
+                        }
+                    }
                 }
                 addToken(tokens, TokenType::NUMBER, n, startLine, startCol);
                 continue;
@@ -254,14 +357,23 @@ public:
             if (c == '`') {
                 advance();
                 std::string raw;
-                while (pos < src.size() && peek() != '`') {
+                bool closed = false;
+                while (pos < src.size()) {
+                    if (peek() == '`') {
+                        closed = true;
+                        break;
+                    }
                     if (peek() == '\\' && peekNext() == '`') {
-                        advance(); raw += '`';
+                        advance();
+                        raw += '`';
                     } else {
                         raw += advance();
                     }
                 }
-                if (pos < src.size()) advance();
+                if (!closed) {
+                    throw std::runtime_error("Unterminated template literal at " + std::to_string(startLine) + ":" + std::to_string(startCol));
+                }
+                advance();
                 addToken(tokens, TokenType::TEMPLATE_STRING, raw, startLine, startCol);
                 continue;
             }

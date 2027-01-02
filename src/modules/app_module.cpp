@@ -1210,4 +1210,8 @@ RQM_EXPORT int rqm_invoke(const char* function_name, const char* json_args, char
 RQM_EXPORT void rqm_free(char* memory) {
     delete[] memory;
 }
+
+RQM_EXPORT int rqm_abi_version() {
+    return RQIO_MODULE_ABI_VERSION;
+}
 #endif

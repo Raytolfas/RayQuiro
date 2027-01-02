@@ -6,6 +6,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct TypeDiagnostic {
@@ -18,6 +19,7 @@ struct TypeDiagnostic {
 struct FunctionTypeInfo {
     std::string returnType = "any";
     std::vector<std::pair<std::string, std::string>> params;
+    size_t minParams = 0;
     bool isVariadic = false;
 };
 
@@ -70,16 +72,18 @@ public:
 private:
     std::vector<TypeDiagnostic> diagnostics_;
     std::vector<std::unordered_map<std::string, std::string>> scopes_;
+    std::vector<std::unordered_set<std::string>> constScopes_;
     std::unordered_map<std::string, FunctionTypeInfo> functions_;
     std::unordered_map<std::string, StructTypeInfo> structs_;
     std::unordered_map<std::string, EnumTypeInfo> enums_;
     std::string currentFuncReturnType_;
     int currentLine_ = 0;
+    int currentCol_ = 1;
 
     void addError(const std::string& message, int line = 0, int col = 0) {
         TypeDiagnostic diag;
         diag.line = line > 0 ? line : currentLine_;
-        diag.col = col > 0 ? col : 1;
+        diag.col = col > 0 ? col : currentCol_;
         diag.message = message;
         diag.isError = true;
         diagnostics_.push_back(diag);
@@ -88,7 +92,7 @@ private:
     void addWarning(const std::string& message, int line = 0, int col = 0) {
         TypeDiagnostic diag;
         diag.line = line > 0 ? line : currentLine_;
-        diag.col = col > 0 ? col : 1;
+        diag.col = col > 0 ? col : currentCol_;
         diag.message = message;
         diag.isError = false;
         diagnostics_.push_back(diag);
@@ -96,17 +100,31 @@ private:
 
     void pushScope() {
         scopes_.push_back({});
+        constScopes_.push_back({});
     }
 
     void popScope() {
-        if (!scopes_.empty()) {
-            scopes_.pop_back();
+        if (!scopes_.empty()) scopes_.pop_back();
+        if (!constScopes_.empty()) constScopes_.pop_back();
+    }
+
+    void setVarType(const std::string& name, const std::string& type, bool isConst = false) {
+        if (scopes_.empty()) pushScope();
+        scopes_.back()[name] = type;
+        if (isConst) {
+            constScopes_.back().insert(name);
+        } else {
+            constScopes_.back().erase(name);
         }
     }
 
-    void setVarType(const std::string& name, const std::string& type) {
-        if (scopes_.empty()) pushScope();
-        scopes_.back()[name] = type;
+    bool isConstVar(const std::string& name) const {
+        for (size_t i = scopes_.size(); i > 0; --i) {
+            if (scopes_[i - 1].find(name) != scopes_[i - 1].end()) {
+                return constScopes_[i - 1].find(name) != constScopes_[i - 1].end();
+            }
+        }
+        return false;
     }
 
     std::string getVarType(const std::string& name) const {
@@ -133,8 +151,6 @@ private:
         if (target == "any" || source == "any") return true;
         if (target == source) return true;
         if (isNumericType(target) && isNumericType(source)) return true;
-        if (target == "string" && source == "string") return true;
-        if (target == "bool" && source == "bool") return true;
         if (target == "array" && (source == "array" || source.find("[]") != std::string::npos)) return true;
         if (target == "object" && (source == "object" || structs_.find(source) != structs_.end())) return true;
         if ((target == "void" || target == "null") && (source == "void" || source == "null")) return true;
@@ -142,56 +158,94 @@ private:
     }
 
     void initBuiltins() {
-        functions_["print"] = FunctionTypeInfo{"void", {{"value", "any"}}, true};
-        functions_["len"] = FunctionTypeInfo{"number", {{"target", "any"}}, false};
-        functions_["sqrt"] = FunctionTypeInfo{"number", {{"x", "number"}}, false};
-        functions_["pow"] = FunctionTypeInfo{"number", {{"base", "number"}, {"exp", "number"}}, false};
-        functions_["abs"] = FunctionTypeInfo{"number", {{"x", "number"}}, false};
-        functions_["min"] = FunctionTypeInfo{"number", {{"a", "number"}, {"b", "number"}}, false};
-        functions_["max"] = FunctionTypeInfo{"number", {{"a", "number"}, {"b", "number"}}, false};
-        functions_["floor"] = FunctionTypeInfo{"number", {{"x", "number"}}, false};
-        functions_["ceil"] = FunctionTypeInfo{"number", {{"x", "number"}}, false};
-        functions_["round"] = FunctionTypeInfo{"number", {{"x", "number"}}, false};
-        functions_["clamp"] = FunctionTypeInfo{"number", {{"val", "number"}, {"min", "number"}, {"max", "number"}}, false};
-        functions_["assert"] = FunctionTypeInfo{"void", {{"cond", "bool"}}, false};
-        functions_["assert_true"] = FunctionTypeInfo{"void", {{"cond", "bool"}}, false};
-        functions_["assert_false"] = FunctionTypeInfo{"void", {{"cond", "bool"}}, false};
-        functions_["assert_eq"] = FunctionTypeInfo{"void", {{"actual", "any"}, {"expected", "any"}}, true};
-        functions_["vec2"] = FunctionTypeInfo{"object", {{"x", "number"}, {"y", "number"}}, false};
-        functions_["vec3"] = FunctionTypeInfo{"object", {{"x", "number"}, {"y", "number"}, {"z", "number"}}, false};
+        functions_["print"] = FunctionTypeInfo{"void", {{"value", "any"}}, 0, true};
+        functions_["println"] = FunctionTypeInfo{"void", {{"value", "any"}}, 0, true};
+        functions_["write"] = FunctionTypeInfo{"void", {{"value", "any"}}, 0, true};
+        functions_["eprint"] = FunctionTypeInfo{"void", {{"value", "any"}}, 0, true};
+        functions_["eprintln"] = FunctionTypeInfo{"void", {{"value", "any"}}, 0, true};
+        functions_["input"] = FunctionTypeInfo{"string", {{"prompt", "any"}}, 0, true};
+        functions_["stdin_read"] = FunctionTypeInfo{"string", {}, 0, false};
+        functions_["len"] = FunctionTypeInfo{"number", {{"target", "any"}}, 1, false};
+        functions_["sqrt"] = FunctionTypeInfo{"number", {{"x", "number"}}, 1, false};
+        functions_["pow"] = FunctionTypeInfo{"number", {{"base", "number"}, {"exp", "number"}}, 2, false};
+        functions_["abs"] = FunctionTypeInfo{"number", {{"x", "number"}}, 1, false};
+        functions_["min"] = FunctionTypeInfo{"number", {{"a", "number"}, {"b", "number"}}, 2, true};
+        functions_["max"] = FunctionTypeInfo{"number", {{"a", "number"}, {"b", "number"}}, 2, true};
+        functions_["floor"] = FunctionTypeInfo{"number", {{"x", "number"}}, 1, false};
+        functions_["ceil"] = FunctionTypeInfo{"number", {{"x", "number"}}, 1, false};
+        functions_["round"] = FunctionTypeInfo{"number", {{"x", "number"}}, 1, false};
+        functions_["clamp"] = FunctionTypeInfo{"number", {{"val", "number"}, {"min", "number"}, {"max", "number"}}, 3, false};
+        functions_["assert"] = FunctionTypeInfo{"void", {{"cond", "bool"}}, 1, true};
+        functions_["assert_true"] = FunctionTypeInfo{"void", {{"cond", "bool"}}, 1, true};
+        functions_["assert_false"] = FunctionTypeInfo{"void", {{"cond", "bool"}}, 1, true};
+        functions_["assert_eq"] = FunctionTypeInfo{"void", {{"actual", "any"}, {"expected", "any"}}, 2, true};
+        functions_["assert_ne"] = FunctionTypeInfo{"void", {{"actual", "any"}, {"expected", "any"}}, 2, true};
+        functions_["assert_null"] = FunctionTypeInfo{"void", {{"actual", "any"}}, 1, true};
+        functions_["vec2"] = FunctionTypeInfo{"object", {{"x", "number"}, {"y", "number"}}, 2, false};
+        functions_["vec3"] = FunctionTypeInfo{"object", {{"x", "number"}, {"y", "number"}, {"z", "number"}}, 3, false};
+        functions_["json.parse"] = FunctionTypeInfo{"any", {{"text", "string"}}, 1, false};
+        functions_["json.stringify"] = FunctionTypeInfo{"string", {{"value", "any"}}, 1, false};
+        functions_["buffer.from_string"] = FunctionTypeInfo{"any", {{"text", "string"}}, 1, false};
+        functions_["log.info"] = FunctionTypeInfo{"void", {{"value", "any"}}, 0, true};
+    }
+
+    void collectDeclaration(Stmt* rawStmt) {
+        if (!rawStmt) return;
+        if (auto exp = dynamic_cast<ExportStmt*>(rawStmt)) {
+            collectDeclaration(exp->declaration.get());
+            return;
+        }
+        if (auto fs = dynamic_cast<FunctionStmt*>(rawStmt)) {
+            if (functions_.find(fs->name) != functions_.end()) {
+                addWarning("Duplicate function declaration '" + fs->name + "'", fs->line, fs->col);
+            }
+            FunctionTypeInfo info;
+            info.returnType = fs->returnType.empty() ? "any" : fs->returnType;
+            bool seenOptional = false;
+            for (const auto& p : fs->params) {
+                info.params.push_back({p.name, p.typeAnnotation.empty() ? "any" : p.typeAnnotation});
+                if (p.isVariadic) {
+                    info.isVariadic = true;
+                    seenOptional = true;
+                } else if (p.defaultValue) {
+                    seenOptional = true;
+                } else if (!seenOptional) {
+                    ++info.minParams;
+                }
+            }
+            functions_[fs->name] = info;
+        } else if (auto ss = dynamic_cast<StructStmt*>(rawStmt)) {
+            StructTypeInfo info;
+            info.name = ss->name;
+            for (const auto& f : ss->fields) {
+                info.fields[f.first] = "any";
+            }
+            structs_[ss->name] = info;
+        } else if (auto es = dynamic_cast<EnumStmt*>(rawStmt)) {
+            EnumTypeInfo info;
+            info.name = es->name;
+            for (const auto& v : es->variants) {
+                info.variants.push_back(v.name);
+            }
+            enums_[es->name] = info;
+        }
     }
 
     void firstPassCollectTypes(const ProgramNode* program) {
         for (const auto& s : program->statements) {
-            if (auto fs = dynamic_cast<FunctionStmt*>(s.get())) {
-                FunctionTypeInfo info;
-                info.returnType = fs->returnType.empty() ? "any" : fs->returnType;
-                for (const auto& p : fs->params) {
-                    info.params.push_back({p.name, p.typeAnnotation.empty() ? "any" : p.typeAnnotation});
-                    if (p.isVariadic) info.isVariadic = true;
-                }
-                functions_[fs->name] = info;
-            } else if (auto ss = dynamic_cast<StructStmt*>(s.get())) {
-                StructTypeInfo info;
-                info.name = ss->name;
-                for (const auto& f : ss->fields) {
-                    info.fields[f.first] = "any";
-                }
-                structs_[ss->name] = info;
-            } else if (auto es = dynamic_cast<EnumStmt*>(s.get())) {
-                EnumTypeInfo info;
-                info.name = es->name;
-                for (const auto& v : es->variants) {
-                    info.variants.push_back(v.name);
-                }
-                enums_[es->name] = info;
-            }
+            collectDeclaration(s.get());
         }
     }
 
     void checkStmt(Stmt* stmt) {
         if (!stmt) return;
-        currentLine_ = stmt->line;
+        if (stmt->line > 0) currentLine_ = stmt->line;
+        currentCol_ = stmt->col > 0 ? stmt->col : 1;
+
+        if (auto exp = dynamic_cast<ExportStmt*>(stmt)) {
+            checkStmt(exp->declaration.get());
+            return;
+        }
 
         if (auto vs = dynamic_cast<VarStmt*>(stmt)) {
             std::string inferred = "any";
@@ -204,9 +258,26 @@ private:
                         addError("Cannot assign value of type '" + inferred + "' to variable '" + vs->name + "' declared as '" + vs->typeAnnotation + "'");
                     }
                 }
-                setVarType(vs->name, vs->typeAnnotation);
+                setVarType(vs->name, vs->typeAnnotation, vs->isConst);
             } else {
-                setVarType(vs->name, inferred);
+                setVarType(vs->name, inferred, vs->isConst);
+            }
+            return;
+        }
+
+        if (auto ad = dynamic_cast<ArrayDestructureStmt*>(stmt)) {
+            inferExprType(ad->init.get());
+            for (const auto& n : ad->names) {
+                if (!n.empty()) setVarType(n, "any", ad->isConst);
+            }
+            return;
+        }
+
+        if (auto od = dynamic_cast<ObjectDestructureStmt*>(stmt)) {
+            inferExprType(od->init.get());
+            for (const auto& [key, local] : od->bindings) {
+                (void)key;
+                setVarType(local, "any", od->isConst);
             }
             return;
         }
@@ -217,7 +288,13 @@ private:
             pushScope();
             for (const auto& p : fs->params) {
                 std::string pType = p.typeAnnotation.empty() ? "any" : p.typeAnnotation;
-                setVarType(p.name, pType);
+                if (p.defaultValue) {
+                    std::string defType = inferExprType(p.defaultValue.get());
+                    if (!isAssignable(pType, defType)) {
+                        addError("Default value for parameter '" + p.name + "' expects '" + pType + "', got '" + defType + "'");
+                    }
+                }
+                setVarType(p.name, pType, false);
             }
             if (fs->body) {
                 for (const auto& s : fs->body->statements) {
@@ -230,17 +307,16 @@ private:
         }
 
         if (auto rs = dynamic_cast<ReturnStmt*>(stmt)) {
-            if (!currentFuncReturnType_.empty() && currentFuncReturnType_ != "any") {
-                if (rs->values.empty()) {
-                    if (currentFuncReturnType_ != "void") {
-                        addError("Function requires return value of type '" + currentFuncReturnType_ + "'");
-                    }
-                } else {
-                    std::string retType = inferExprType(rs->values[0].get());
+            for (size_t i = 0; i < rs->values.size(); ++i) {
+                std::string retType = inferExprType(rs->values[i].get());
+                if (i == 0 && rs->values.size() == 1 && !currentFuncReturnType_.empty() && currentFuncReturnType_ != "any") {
                     if (!isAssignable(currentFuncReturnType_, retType)) {
                         addError("Return type mismatch: expected '" + currentFuncReturnType_ + "', got '" + retType + "'");
                     }
                 }
+            }
+            if (rs->values.empty() && !currentFuncReturnType_.empty() && currentFuncReturnType_ != "any" && currentFuncReturnType_ != "void") {
+                addError("Function requires return value of type '" + currentFuncReturnType_ + "'");
             }
             return;
         }
@@ -264,13 +340,15 @@ private:
         if (auto ws = dynamic_cast<WhileStmt*>(stmt)) {
             inferExprType(ws->condition.get());
             checkStmt(ws->body.get());
+            if (ws->increment) checkStmt(ws->increment.get());
             return;
         }
 
         if (auto fis = dynamic_cast<ForInStmt*>(stmt)) {
+            inferExprType(fis->iterable.get());
             pushScope();
-            setVarType(fis->keyVar, "any");
-            if (!fis->valVar.empty()) setVarType(fis->valVar, "any");
+            setVarType(fis->keyVar, "any", false);
+            if (!fis->valVar.empty()) setVarType(fis->valVar, "any", false);
             checkStmt(fis->body.get());
             popScope();
             return;
@@ -281,11 +359,62 @@ private:
             return;
         }
 
+        if (auto ts = dynamic_cast<ThrowStmt*>(stmt)) {
+            inferExprType(ts->value.get());
+            return;
+        }
+
+        if (auto sp = dynamic_cast<SpawnStmt*>(stmt)) {
+            inferExprType(sp->callExpr.get());
+            return;
+        }
+
+        if (auto ds = dynamic_cast<DeferStmt*>(stmt)) {
+            checkStmt(ds->statement.get());
+            return;
+        }
+
+        if (auto tst = dynamic_cast<TestStmt*>(stmt)) {
+            checkStmt(tst->body.get());
+            return;
+        }
+
+        if (auto ls = dynamic_cast<LogStmt*>(stmt)) {
+            inferExprType(ls->message.get());
+            return;
+        }
+
+        if (auto ss = dynamic_cast<StructStmt*>(stmt)) {
+            for (const auto& f : ss->fields) {
+                inferExprType(f.second.get());
+            }
+            return;
+        }
+
+        if (auto sw = dynamic_cast<SwitchStmt*>(stmt)) {
+            inferExprType(sw->subject.get());
+            for (const auto& c : sw->cases) {
+                if (c.value) inferExprType(c.value.get());
+                for (const auto& s : c.body) checkStmt(s.get());
+            }
+            return;
+        }
+
+        if (auto ms = dynamic_cast<MatchStmt*>(stmt)) {
+            inferExprType(ms->subject.get());
+            for (const auto& arm : ms->arms) {
+                if (arm.pattern) inferExprType(arm.pattern.get());
+                if (arm.guard) inferExprType(arm.guard.get());
+                checkStmt(arm.body.get());
+            }
+            return;
+        }
+
         if (auto tcs = dynamic_cast<TryCatchStmt*>(stmt)) {
             if (tcs->tryBody) checkStmt(tcs->tryBody.get());
             if (tcs->catchBody) {
                 pushScope();
-                if (!tcs->errorParam.empty()) setVarType(tcs->errorParam, "any");
+                if (!tcs->errorParam.empty()) setVarType(tcs->errorParam, "any", false);
                 checkStmt(tcs->catchBody.get());
                 popScope();
             }
@@ -314,6 +443,83 @@ private:
             return "any";
         }
 
+        if (auto assign = dynamic_cast<AssignExpr*>(expr)) {
+            if (hasVar(assign->name) && isConstVar(assign->name)) {
+                addError("Cannot reassign const variable '" + assign->name + "'");
+            }
+            std::string valType = inferExprType(assign->value.get());
+            if (hasVar(assign->name)) {
+                std::string targetType = getVarType(assign->name);
+                if (!isAssignable(targetType, valType)) {
+                    addError("Cannot assign value of type '" + valType + "' to variable '" + assign->name + "' of type '" + targetType + "'");
+                }
+            }
+            return valType;
+        }
+
+        if (auto ca = dynamic_cast<CompoundAssignExpr*>(expr)) {
+            if (hasVar(ca->name) && isConstVar(ca->name)) {
+                addError("Cannot mutate const variable '" + ca->name + "'");
+            }
+            return inferExprType(ca->value.get());
+        }
+
+        if (auto si = dynamic_cast<SetIndexExpr*>(expr)) {
+            inferExprType(si->object.get());
+            inferExprType(si->index.get());
+            return inferExprType(si->value.get());
+        }
+
+        if (auto post = dynamic_cast<PostfixExpr*>(expr)) {
+            if (hasVar(post->name) && isConstVar(post->name)) {
+                addError("Cannot apply '" + post->op + "' to const variable '" + post->name + "'");
+            }
+            return "number";
+        }
+
+        if (auto arr = dynamic_cast<ArrayExpr*>(expr)) {
+            for (const auto& e : arr->elements) inferExprType(e.get());
+            return "array";
+        }
+
+        if (auto obj = dynamic_cast<ObjectExpr*>(expr)) {
+            for (const auto& f : obj->fields) inferExprType(f.second.get());
+            return "object";
+        }
+
+        if (auto idx = dynamic_cast<IndexExpr*>(expr)) {
+            inferExprType(idx->target.get());
+            inferExprType(idx->index.get());
+            return "any";
+        }
+
+        if (auto aw = dynamic_cast<AwaitExpr*>(expr)) {
+            return inferExprType(aw->operand.get());
+        }
+
+        if (auto lam = dynamic_cast<LambdaExpr*>(expr)) {
+            std::string prevReturn = currentFuncReturnType_;
+            currentFuncReturnType_ = "any";
+            pushScope();
+            for (const auto& p : lam->params) {
+                if (p.defaultValue) inferExprType(p.defaultValue.get());
+                setVarType(p.name, p.typeAnnotation.empty() ? "any" : p.typeAnnotation, false);
+            }
+            if (lam->body) {
+                for (const auto& s : lam->body->statements) checkStmt(s.get());
+            }
+            popScope();
+            currentFuncReturnType_ = prevReturn;
+            return "function";
+        }
+
+        if (auto ter = dynamic_cast<TernaryExpr*>(expr)) {
+            inferExprType(ter->condition.get());
+            std::string thenType = inferExprType(ter->thenExpr.get());
+            std::string elseType = inferExprType(ter->elseExpr.get());
+            return thenType == elseType ? thenType : "any";
+        }
+
         if (auto bin = dynamic_cast<BinaryExpr*>(expr)) {
             std::string leftType = inferExprType(bin->left.get());
             std::string rightType = inferExprType(bin->right.get());
@@ -324,7 +530,8 @@ private:
                 return "any";
             }
 
-            if (bin->op == "-" || bin->op == "*" || bin->op == "/" || bin->op == "%") {
+            if (bin->op == "-" || bin->op == "*" || bin->op == "/" || bin->op == "%" ||
+                bin->op == "&" || bin->op == "|" || bin->op == "^" || bin->op == "<<" || bin->op == ">>") {
                 if (leftType != "any" && !isNumericType(leftType)) {
                     addError("Operator '" + bin->op + "' cannot be applied to type '" + leftType + "'");
                 }
@@ -344,11 +551,7 @@ private:
                 return "bool";
             }
 
-            if (bin->op == "==" || bin->op == "!=") {
-                return "bool";
-            }
-
-            if (bin->op == "&&" || bin->op == "||") {
+            if (bin->op == "==" || bin->op == "!=" || bin->op == "&&" || bin->op == "||") {
                 return "bool";
             }
 
@@ -358,7 +561,7 @@ private:
         if (auto un = dynamic_cast<UnaryExpr*>(expr)) {
             std::string rightType = inferExprType(un->right.get());
             if (un->op == "!") return "bool";
-            if (un->op == "-" || un->op == "+") {
+            if (un->op == "-" || un->op == "+" || un->op == "~") {
                 if (rightType != "any" && !isNumericType(rightType)) {
                     addError("Unary operator '" + un->op + "' cannot be applied to type '" + rightType + "'");
                 }
@@ -372,12 +575,21 @@ private:
             auto fit = functions_.find(call->callee);
             if (fit != functions_.end()) {
                 const auto& finfo = fit->second;
-                for (size_t i = 0; i < call->args.size() && i < finfo.params.size(); ++i) {
+                if (call->args.size() < finfo.minParams) {
+                    addError("Function '" + call->callee + "' expects at least " + std::to_string(finfo.minParams) +
+                             " argument(s), got " + std::to_string(call->args.size()));
+                } else if (!finfo.isVariadic && call->args.size() > finfo.params.size()) {
+                    addError("Function '" + call->callee + "' expects at most " + std::to_string(finfo.params.size()) +
+                             " argument(s), got " + std::to_string(call->args.size()));
+                }
+                for (size_t i = 0; i < call->args.size(); ++i) {
                     std::string argType = inferExprType(call->args[i].get());
-                    const std::string& paramType = finfo.params[i].second;
-                    if (!paramType.empty() && paramType != "any") {
-                        if (!isAssignable(paramType, argType)) {
-                            addError("Argument " + std::to_string(i + 1) + " of '" + call->callee + "' expects type '" + paramType + "', got '" + argType + "'");
+                    if (i < finfo.params.size()) {
+                        const std::string& paramType = finfo.params[i].second;
+                        if (!paramType.empty() && paramType != "any") {
+                            if (!isAssignable(paramType, argType)) {
+                                addError("Argument " + std::to_string(i + 1) + " of '" + call->callee + "' expects type '" + paramType + "', got '" + argType + "'");
+                            }
                         }
                     }
                 }
@@ -404,7 +616,10 @@ private:
             return sinst->typeName;
         }
 
-        if (dynamic_cast<TemplateLiteralExpr*>(expr)) {
+        if (auto tmpl = dynamic_cast<TemplateLiteralExpr*>(expr)) {
+            for (const auto& e : tmpl->exprs) {
+                inferExprType(e.get());
+            }
             return "string";
         }
 
@@ -416,15 +631,21 @@ private:
 
         if (auto oce = dynamic_cast<OptionalChainExpr*>(expr)) {
             inferExprType(oce->object.get());
+            if (oce->index) inferExprType(oce->index.get());
             return "any";
         }
 
-        if (dynamic_cast<RangeExpr*>(expr)) {
+        if (auto re = dynamic_cast<RangeExpr*>(expr)) {
+            inferExprType(re->start.get());
+            inferExprType(re->end.get());
             return "array";
         }
 
-        if (dynamic_cast<SliceExpr*>(expr)) {
-            return "array";
+        if (auto sl = dynamic_cast<SliceExpr*>(expr)) {
+            std::string targetType = inferExprType(sl->target.get());
+            if (sl->start) inferExprType(sl->start.get());
+            if (sl->end) inferExprType(sl->end.get());
+            return targetType == "string" ? "string" : "array";
         }
 
         return "any";

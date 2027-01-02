@@ -84,6 +84,7 @@ struct BytecodeFunction {
     std::string name;
     std::vector<std::string> params;
     std::vector<Instruction> code;
+    std::vector<int> lines;
     std::vector<VMValue> constants;
     int localCount = 0;
     bool isVariadic = false;

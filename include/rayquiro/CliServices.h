@@ -20,6 +20,7 @@
 #include <unistd.h>
 #endif
 
+#include "Hash.h"
 #include "UserPaths.h"
 
 namespace RayQuiroCliServices {
@@ -35,13 +36,41 @@ struct NativeModulePackage {
     std::string name;
     std::string file;
     std::string source;
+    std::string sha256;
 };
 
 struct UpdateManifest {
     std::string version;
     std::string downloadUrl;
+    std::string sha256;
     std::string notesUrl;
 };
+
+inline std::string shQuote(const std::string& value) {
+    std::string result = "'";
+    for (char ch : value) {
+        if (ch == '\'') {
+            result += "'\\''";
+        } else {
+            result += ch;
+        }
+    }
+    result += "'";
+    return result;
+}
+
+inline bool isSafeModuleFileName(const std::string& name) {
+    if (name.empty() || name.find("..") != std::string::npos ||
+        name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
+        return false;
+    }
+    for (unsigned char ch : name) {
+        if (!(std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
 
 inline std::string trim(const std::string& value) {
     size_t start = 0;
@@ -62,6 +91,18 @@ inline std::string toLower(std::string value) {
         return static_cast<char>(std::tolower(ch));
     });
     return value;
+}
+
+inline void verifySha256IfPresent(const std::filesystem::path& filePath, const std::string& expectedHex) {
+    const std::string trimmed = toLower(trim(expectedHex));
+    if (trimmed.empty()) return;
+    const std::string actual = toLower(RayQuiroHash::sha256FileHex(filePath));
+    if (!RayQuiroHash::constantTimeEqual(actual, trimmed)) {
+        std::error_code ignored;
+        std::filesystem::remove(filePath, ignored);
+        throw std::runtime_error("SHA-256 verification failed for " + filePath.string() +
+                                 " (expected " + trimmed + ", got " + actual + ").");
+    }
 }
 
 inline std::string sanitizeName(std::string value) {
@@ -319,6 +360,7 @@ inline std::vector<NativeModulePackage> parseNativeModuleRegistry(const std::str
         if (package.source.empty()) {
             package.source = findJsonStringValue(object, "url").value_or("");
         }
+        package.sha256 = findJsonStringValue(object, "sha256").value_or("");
         packages.push_back(package);
     }
 
@@ -328,12 +370,30 @@ inline std::vector<NativeModulePackage> parseNativeModuleRegistry(const std::str
 inline UpdateManifest parseUpdateManifest(const std::string& json) {
     UpdateManifest manifest;
     manifest.version = findJsonStringValue(json, "version").value_or("");
+#ifdef RQIO_LITE
+#ifdef _WIN32
+    manifest.downloadUrl = findJsonStringValue(json, "windows_lite_url").value_or("");
+    manifest.sha256 = findJsonStringValue(json, "windows_lite_sha256").value_or("");
+#elif defined(__APPLE__)
+    manifest.downloadUrl = findJsonStringValue(json, "macos_lite_url").value_or("");
+    manifest.sha256 = findJsonStringValue(json, "macos_lite_sha256").value_or("");
+#else
+    manifest.downloadUrl = findJsonStringValue(json, "linux_lite_url").value_or("");
+    manifest.sha256 = findJsonStringValue(json, "linux_lite_sha256").value_or("");
+#endif
+    if (manifest.sha256.empty()) {
+        manifest.sha256 = findJsonStringValue(json, "lite_sha256").value_or("");
+    }
+#else
 #ifdef _WIN32
     manifest.downloadUrl = findJsonStringValue(json, "windows_url").value_or("");
+    manifest.sha256 = findJsonStringValue(json, "windows_sha256").value_or("");
 #elif defined(__APPLE__)
     manifest.downloadUrl = findJsonStringValue(json, "macos_url").value_or("");
+    manifest.sha256 = findJsonStringValue(json, "macos_sha256").value_or("");
 #else
     manifest.downloadUrl = findJsonStringValue(json, "linux_url").value_or("");
+    manifest.sha256 = findJsonStringValue(json, "linux_sha256").value_or("");
 #endif
     if (manifest.downloadUrl.empty()) {
         manifest.downloadUrl = findJsonStringValue(json, "download_url").value_or("");
@@ -347,6 +407,10 @@ inline UpdateManifest parseUpdateManifest(const std::string& json) {
     if (manifest.downloadUrl.empty()) {
         manifest.downloadUrl = findJsonStringValue(json, "url").value_or("");
     }
+    if (manifest.sha256.empty()) {
+        manifest.sha256 = findJsonStringValue(json, "sha256").value_or("");
+    }
+#endif
     manifest.notesUrl = findJsonStringValue(json, "notes_url").value_or("");
     return manifest;
 }
@@ -415,13 +479,15 @@ inline void fetchResource(const std::string& source, const std::filesystem::path
 
 #ifndef _WIN32
     std::filesystem::create_directories(outPath.parent_path());
-    std::string command = "curl -L -s -o \"" + outPath.string() + "\" \"" + source + "\"";
+    std::string command = "curl -fSL -s -o " + shQuote(outPath.string()) + " " + shQuote(source);
     int code = std::system(command.c_str());
     if (code != 0) {
-        command = "wget -q -O \"" + outPath.string() + "\" \"" + source + "\"";
+        command = "wget -q -O " + shQuote(outPath.string()) + " " + shQuote(source);
         code = std::system(command.c_str());
     }
     if (code != 0) {
+        std::error_code ignored;
+        std::filesystem::remove(outPath, ignored);
         throw std::runtime_error("Failed to download: " + source);
     }
 #else
@@ -429,8 +495,10 @@ inline void fetchResource(const std::string& source, const std::filesystem::path
     script << "$ErrorActionPreference = 'Stop'\n";
     script << "$ProgressPreference = 'SilentlyContinue'\n";
     script << "New-Item -ItemType Directory -Force -Path " << psQuote(outPath.parent_path().string()) << " | Out-Null\n";
-    script << "Invoke-WebRequest -Uri " << psQuote(source) << " -OutFile " << psQuote(outPath.string()) << "\n";
+    script << "Invoke-WebRequest -UseBasicParsing -Uri " << psQuote(source) << " -OutFile " << psQuote(outPath.string()) << "\n";
     if (runPowerShellScript(script.str(), "rqio_fetch") != 0) {
+        std::error_code ignored;
+        std::filesystem::remove(outPath, ignored);
         throw std::runtime_error("Failed to download: " + source);
     }
 #endif
@@ -439,7 +507,7 @@ inline void fetchResource(const std::string& source, const std::filesystem::path
 inline void expandZipArchive(const std::filesystem::path& zipPath, const std::filesystem::path& outDir) {
 #ifndef _WIN32
     std::filesystem::create_directories(outDir);
-    std::string command = "unzip -q -o \"" + zipPath.string() + "\" -d \"" + outDir.string() + "\"";
+    std::string command = "unzip -q -o " + shQuote(zipPath.string()) + " -d " + shQuote(outDir.string());
     int code = std::system(command.c_str());
     if (code != 0) {
         throw std::runtime_error("Failed to extract archive: " + zipPath.string());
@@ -641,9 +709,14 @@ inline int installNativeModule(
         throw std::runtime_error("Native module names must look like rayquiro.<module>");
     }
 
-    const std::string shortName = sanitizeName(nativeModuleShortName(spec));
+    const std::string rawShort = nativeModuleShortName(spec);
+    if (!isSafeModuleFileName(rawShort)) {
+        throw std::runtime_error("Invalid native module name: " + spec);
+    }
+    const std::string shortName = sanitizeName(rawShort);
     std::string fileName = shortName + nativeModuleExtension();
     std::string source = nativeModulesBaseUrl() + fileName;
+    std::string expectedSha256;
 
     try {
         const std::filesystem::path registryPath = makeTempPath("rqio_modules", ".json");
@@ -659,33 +732,101 @@ inline int installNativeModule(
             const std::string packageFile = toLower(trim(package.file));
             if (packageName == wantedName || (!packageFile.empty() && packageFile == wantedFile)) {
                 if (!package.file.empty()) {
-                     fileName = package.file;
+                    if (!isSafeModuleFileName(package.file)) {
+                        throw std::runtime_error("Unsafe module file name in registry: " + package.file);
+                    }
+                    fileName = package.file;
                 }
                 if (!package.source.empty()) {
-                     source = package.source;
+                    source = package.source;
                 } else {
-                     source = nativeModulesBaseUrl() + fileName;
+                    source = nativeModulesBaseUrl() + fileName;
                 }
+                expectedSha256 = package.sha256;
                 break;
             }
         }
-    } catch (...) {
-
+    } catch (const std::runtime_error& err) {
+        if (std::string(err.what()).find("Unsafe module file name") != std::string::npos) {
+            throw;
+        }
     }
 
     const std::filesystem::path targetPath = installRoot / fileName;
+    std::filesystem::create_directories(installRoot);
     fetchResource(source, targetPath);
+    verifySha256IfPresent(targetPath, expectedSha256);
 
     std::ostringstream metadata;
     metadata << "{\n";
     metadata << "  \"name\": \"" << jsonEscape(spec) << "\",\n";
     metadata << "  \"file\": \"" << jsonEscape(fileName) << "\",\n";
     metadata << "  \"source\": \"" << jsonEscape(source) << "\",\n";
+    if (!expectedSha256.empty()) {
+        metadata << "  \"sha256\": \"" << jsonEscape(expectedSha256) << "\",\n";
+    }
     metadata << "  \"installed_at_utc\": \"" << jsonEscape(nowIsoUtc()) << "\"\n";
     metadata << "}\n";
     writeText(installRoot / (shortName + ".rqio-module.json"), metadata.str());
 
     std::cout << "[RayQuiro] Installed native module '" << spec << "' into " << targetPath.string() << std::endl;
+    return 0;
+}
+
+inline int listNativeModules(const std::vector<std::filesystem::path>& roots) {
+    size_t foundCount = 0;
+    const std::string ext = nativeModuleExtension();
+    std::vector<std::string> seen;
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            if (toLower(entry.path().extension().string()) == toLower(ext)) {
+                std::error_code canEc;
+                const std::string key = toLower(std::filesystem::weakly_canonical(entry.path(), canEc).string());
+                if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+                seen.push_back(key);
+                std::cout << "  " << entry.path().stem().string()
+                          << " (" << entry.path().string() << ", "
+                          << entry.file_size(ec) << " bytes)\n";
+                ++foundCount;
+            }
+        }
+    }
+    if (foundCount == 0) {
+        std::cout << "No native modules installed.\n";
+    }
+    return 0;
+}
+
+inline int removeNativeModule(
+    const std::string& spec,
+    const std::filesystem::path& installRoot
+) {
+    std::string rawName = trim(spec);
+    if (rawName.rfind("rayquiro.", 0) == 0) {
+        rawName = nativeModuleShortName(rawName);
+    }
+    if (!isSafeModuleFileName(rawName)) {
+        throw std::runtime_error("Invalid native module name: " + spec);
+    }
+    const std::string shortName = sanitizeName(rawName);
+    const std::filesystem::path modPath = installRoot / (shortName + nativeModuleExtension());
+    const std::filesystem::path metaPath = installRoot / (shortName + ".rqio-module.json");
+    bool removed = false;
+    std::error_code ec;
+    if (std::filesystem::exists(modPath, ec)) {
+        std::filesystem::remove(modPath, ec);
+        removed = !ec;
+    }
+    if (std::filesystem::exists(metaPath, ec)) {
+        std::filesystem::remove(metaPath, ec);
+    }
+    if (!removed) {
+        throw std::runtime_error("Native module not found: " + modPath.string());
+    }
+    std::cout << "[RayQuiro] Removed native module '" << shortName << "' from " << modPath.string() << std::endl;
     return 0;
 }
 
@@ -698,7 +839,7 @@ inline void launchHiddenBatch(const std::filesystem::path& batchPath) {
         throw std::runtime_error("Failed to launch updater batch.");
     }
 #else
-    const std::string cmd = "nohup bash \"" + batchPath.string() + "\" >/dev/null 2>&1 &";
+    const std::string cmd = "nohup bash " + shQuote(batchPath.string()) + " >/dev/null 2>&1 &";
     if (std::system(cmd.c_str()) != 0) {
         throw std::runtime_error("Failed to launch updater shell script.");
     }
@@ -890,7 +1031,11 @@ inline int selfUpdate(
 
     if (manifest.version.empty() || manifest.downloadUrl.empty()) {
         writeUpdateState(currentVersion, manifest.version, "invalid-manifest", updateManifestUrl(), manifest.downloadUrl);
+#ifdef RQIO_LITE
+        throw std::runtime_error("Update manifest is missing a lite binary URL for this platform (windows_lite_url / linux_lite_url / macos_lite_url).");
+#else
         throw std::runtime_error("Update manifest is missing 'version' or 'download_url'.");
+#endif
     }
 
     const int comparison = compareVersions(currentVersion, manifest.version);
@@ -911,6 +1056,7 @@ inline int selfUpdate(
     const std::filesystem::path assetPath = RayQuiroUserPaths::updatesRoot() /
         ("rqio_update" + std::filesystem::path(manifest.downloadUrl).extension().string());
     fetchResource(manifest.downloadUrl, assetPath);
+    verifySha256IfPresent(assetPath, manifest.sha256);
     createSelfUpdateScripts(exePath, assetPath, currentVersion, manifest.version, relaunchCmd);
 
     std::cout << "[RayQuiro] Update downloaded. The updater is replacing files in " << exePath.parent_path().string() << std::endl;

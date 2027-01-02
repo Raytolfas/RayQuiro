@@ -27,6 +27,7 @@
 #include "TypeChecker.h"
 #include "Repl.h"
 #include "Log.h"
+#include "Version.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -34,7 +35,7 @@
 #endif
 
 namespace {
-const char* kRayQuiroVersion = "1.6";
+const char* kRayQuiroVersion = RQIO_VERSION;
 
 std::string rebuildCommandLine(int argc, char* argv[]) {
     std::string cmd;
@@ -104,7 +105,8 @@ enum class CliMode {
     Test,
     Check,
     CCompile,
-    FfiGen
+    FfiGen,
+    ModuleManage
 };
 
 struct CliOptions {
@@ -128,6 +130,11 @@ struct CliOptions {
     bool useLLVM     = false;
     bool emitLLVM    = false;
     bool testNative  = false;
+    bool testJson    = false;
+    bool formatCheck = false;
+    std::string testFilter;
+    std::string moduleAction;
+    std::string moduleName;
     std::string targetTriple;
     int  dapPort = 4711;
     std::vector<std::string> scriptArgs;
@@ -143,42 +150,51 @@ struct ProjectConfig {
 };
 
 void printHelp() {
-    std::cout << "\033[1;36mRayQuiro\033[0m " << kRayQuiroVersion << " — fast, modern, expressive systems language\n\n";
+    std::cout << "\033[1;36mRayQuiro\033[0m " << kRayQuiroVersion << "\n\n";
     std::cout << "\033[1mUsage:\033[0m\n";
     std::cout << "  rqio run <script.rq>      Execute script with Bytecode VM\n";
     std::cout << "  rqio build <script.rq>    Compile into standalone native binary\n";
-    std::cout << "  rqio check <script.rq>    Validate syntax and AST structure\n";
+    std::cout << "  rqio pack <script.rq>     Compile script into .rqb bytecode package\n";
+    std::cout << "  rqio bundle <script.rq>   Bundle script with runtime\n";
+    std::cout << "  rqio check <script.rq>    Validate syntax and types\n";
+    std::cout << "  rqio fmt [--check] <file> Format source file\n";
     std::cout << "  rqio test [path]          Run test suites\n";
     std::cout << "  rqio repl                 Launch interactive REPL\n";
     std::cout << "  rqio                      Run current project or launch REPL\n\n";
-    std::cout << "\033[1mProject & Packages:\033[0m\n";
+    std::cout << "\033[1mProject & Modules:\033[0m\n";
     std::cout << "  rqio init [path]          Initialize project with rqio.json\n";
     std::cout << "  rqio add <pkg>            Add package dependency\n";
     std::cout << "  rqio install              Install dependencies from rqio.json\n";
     std::cout << "  rqio remove <pkg>         Remove installed package\n";
-    std::cout << "  rqio list                 Show installed packages\n\n";
-    std::cout << "\033[1mBuild Options:\033[0m\n";
-    std::cout << "  -o <path>                 Output binary path\n";
+    std::cout << "  rqio list                 Show installed packages\n";
+    std::cout << "  rqio module install <m>   Install native module\n";
+    std::cout << "  rqio module list          List installed native modules\n";
+    std::cout << "  rqio module remove <m>    Remove native module\n\n";
+    std::cout << "\033[1mOptions:\033[0m\n";
+    std::cout << "  -o <path>                 Output path\n";
     std::cout << "  --release                 Optimize build with -O3\n";
     std::cout << "  --debug                   Emit debug symbols\n";
-    std::cout << "  --emit-llvm               Generate direct LLVM IR\n";
+    std::cout << "  --emit-llvm               Generate LLVM IR\n";
     std::cout << "  --target <arch>           Target architecture triple\n";
-    std::cout << "  --tcc                     Fast compilation with TinyCC\n";
-    std::cout << "  --llvm                    Optimized compilation with LLVM Clang\n";
-    std::cout << "  --native                  Execute tests in native compiler mode\n";
+    std::cout << "  --tcc                     Compile with TinyCC\n";
+    std::cout << "  --llvm                    Compile with LLVM Clang\n";
+    std::cout << "  --native                  Run tests in native mode\n";
+    std::cout << "  --filter <substr>         Filter test files by name\n";
+    std::cout << "  --json                    Print test results as JSON\n";
+    std::cout << "  --check                   Verify formatting without writing\n";
     std::cout << "  --watch                   Hot reload on file changes\n\n";
     std::cout << "\033[1mTooling:\033[0m\n";
     std::cout << "  rqio lsp                  Start Language Server Protocol\n";
     std::cout << "  rqio debug <script.rq>    Start DAP debug adapter\n";
     std::cout << "  rqio ffi-gen <header.h>   Generate C FFI bindings\n";
-    std::cout << "  rqio cc <files.c>         Autonomous C compiler\n";
-    std::cout << "  rqio self-update          Update rqio toolchain to latest release\n";
+    std::cout << "  rqio cc <files.c>         Run TinyCC C compiler\n";
+    std::cout << "  rqio self-update [check]  Update rqio binary\n";
     std::cout << "  rqio version              Print compiler version\n";
     std::cout << "  rqio help                 Show this help menu\n\n";
     std::cout << "\033[1mNamespaces:\033[0m\n";
     std::cout << "  systems                   arena, buffer, struct, ffi, wasm\n";
-    std::cout << "  stdlib                    fs, path, env, process, json, datetime, regex, crypto\n";
-    std::cout << "  framework                 web, app, ui, engine\n";
+    std::cout << "  stdlib                    fs, path, env, process, json, url, net, http, datetime, regex, crypto\n";
+    std::cout << "  modules                   web, app, ui, engine\n";
 }
 
 std::optional<std::filesystem::path> resolveScriptPath(const std::string& rawValue) {
@@ -415,10 +431,34 @@ CliOptions parseArguments(int argc, char* argv[]) {
                 options.useTCC = true;
             } else if (arg == "--llvm") {
                 options.useLLVM = true;
+            } else if (arg == "--json") {
+                options.testJson = true;
+            } else if (arg == "--filter" && index + 1 < argc) {
+                options.testFilter = argv[++index];
+            } else if (arg.rfind("--filter=", 0) == 0) {
+                options.testFilter = arg.substr(9);
             } else if (!arg.empty() && arg[0] != '-') {
                 options.inputPath = arg;
             }
             ++index;
+        }
+        return options;
+    }
+    if (first == "module" || first == "mod") {
+        options.mode = CliMode::ModuleManage;
+        ++index;
+        if (index < argc) {
+            options.moduleAction = argv[index++];
+        } else {
+            options.moduleAction = "list";
+        }
+        for (; index < argc; ++index) {
+            std::string arg = argv[index];
+            if (arg == "--local") {
+                options.localInstall = true;
+            } else if (options.moduleName.empty() && !arg.empty() && arg[0] != '-') {
+                options.moduleName = arg;
+            }
         }
         return options;
     }
@@ -556,44 +596,6 @@ CliOptions parseArguments(int argc, char* argv[]) {
     } else if (first == "lsp") {
         options.mode = CliMode::Lsp;
         return options;
-    } else if (first == "add") {
-        options.mode = CliMode::PackageAdd;
-        ++index;
-        if (index < argc) {
-            options.packageSpec = argv[index++];
-        }
-    } else if (first == "install" || first == "i") {
-        options.mode = CliMode::PackageInstall;
-        ++index;
-        for (; index < argc; ++index) {
-            const std::string a = argv[index];
-            if (a == "--local") { options.localInstall = true; continue; }
-            if (options.packageSpec.empty() && a.rfind("--", 0) != 0) {
-                options.packageSpec = a;
-                options.mode = CliMode::PackageAdd;
-                continue;
-            }
-        }
-        return options;
-    } else if (first == "remove" || first == "rm") {
-        options.mode = CliMode::PackageRemove;
-        ++index;
-        if (index < argc) {
-            options.packageName = argv[index++];
-        }
-    } else if (first == "list" || first == "ls") {
-        options.mode = CliMode::PackageList;
-        ++index;
-    } else if (first == "init") {
-        options.mode = CliMode::Init;
-        if (index + 1 < argc && std::string(argv[index + 1]).rfind("--", 0) != 0
-                              && std::string(argv[index + 1]).find('=') == std::string::npos) {
-            options.initPath = argv[index + 1];
-            index += 2;
-        } else {
-            options.initPath = "";
-            ++index;
-        }
     }
 
     for (int i = index; i < argc; ++i) {
@@ -604,6 +606,11 @@ CliOptions parseArguments(int argc, char* argv[]) {
                 options.scriptArgs.push_back(argv[j]);
             }
             break;
+        }
+
+        if (arg == "--check" && options.mode == CliMode::Format) {
+            options.formatCheck = true;
+            continue;
         }
 
         if (arg == "-o" && i + 1 < argc) {
@@ -949,18 +956,35 @@ int runTestSuite(const CliOptions& cliOptions, const ProjectConfig& projectConfi
         }
     }
 
+    if (!cliOptions.testFilter.empty()) {
+        std::vector<std::filesystem::path> filtered;
+        for (const auto& f : testFiles) {
+            if (f.filename().string().find(cliOptions.testFilter) != std::string::npos ||
+                f.generic_string().find(cliOptions.testFilter) != std::string::npos) {
+                filtered.push_back(f);
+            }
+        }
+        testFiles = std::move(filtered);
+    }
+
     std::sort(testFiles.begin(), testFiles.end());
 
-    std::cout << "\033[1;36m[RayQuiro Test Runner v" << kRayQuiroVersion << (cliOptions.testNative ? " (Native Compiler Mode)" : " (Bytecode VM Mode)") << "]\033[0m\n";
-    if (testFiles.empty()) {
-        std::cout << "No tests found.\n";
+    if (!cliOptions.testJson) {
+        std::cout << "\033[1;36m[RayQuiro Test Runner v" << kRayQuiroVersion << (cliOptions.testNative ? " (Native Compiler Mode)" : " (Bytecode VM Mode)") << "]\033[0m\n";
+        if (testFiles.empty()) {
+            std::cout << "No tests found.\n";
+            return 0;
+        }
+        std::cout << "Discovered " << testFiles.size() << " test file(s):\n\n";
+    } else if (testFiles.empty()) {
+        std::cout << "{\"passed\":0,\"failed\":0,\"total\":0,\"duration_ms\":0,\"tests\":[]}\n";
         return 0;
     }
 
-    std::cout << "Discovered " << testFiles.size() << " test file(s):\n\n";
-
     size_t passed = 0;
     size_t failed = 0;
+    std::ostringstream jsonItems;
+    bool firstJson = true;
     auto totalStart = std::chrono::high_resolution_clock::now();
 
     for (const auto& testFile : testFiles) {
@@ -1043,7 +1067,19 @@ int runTestSuite(const CliOptions& cliOptions, const ProjectConfig& projectConfi
         auto end = std::chrono::high_resolution_clock::now();
         double elapsedMs = std::chrono::duration<double, std::milli>(end - start).count();
 
-        if (ok) {
+        if (cliOptions.testJson) {
+            if (!firstJson) jsonItems << ",";
+            firstJson = false;
+            jsonItems << "{\"file\":\"" << RayQuiroCliServices::jsonEscape(relPath.generic_string())
+                      << "\",\"status\":\"" << (ok ? "pass" : "fail")
+                      << "\",\"duration_ms\":" << std::fixed << std::setprecision(2) << elapsedMs;
+            if (!ok) {
+                jsonItems << ",\"error\":\"" << RayQuiroCliServices::jsonEscape(errorMsg) << "\"";
+            }
+            jsonItems << "}";
+            if (ok) passed++;
+            else failed++;
+        } else if (ok) {
             std::cout << "  \033[1;32m[PASS]\033[0m " << relPath.string() << " (" << std::fixed << std::setprecision(1) << elapsedMs << "ms)\n";
             passed++;
         } else {
@@ -1055,6 +1091,15 @@ int runTestSuite(const CliOptions& cliOptions, const ProjectConfig& projectConfi
 
     auto totalEnd = std::chrono::high_resolution_clock::now();
     double totalMs = std::chrono::duration<double, std::milli>(totalEnd - totalStart).count();
+
+    if (cliOptions.testJson) {
+        std::cout << "{\"passed\":" << passed
+                  << ",\"failed\":" << failed
+                  << ",\"total\":" << testFiles.size()
+                  << ",\"duration_ms\":" << std::fixed << std::setprecision(2) << totalMs
+                  << ",\"tests\":[" << jsonItems.str() << "]}\n";
+        return failed > 0 ? 1 : 0;
+    }
 
     std::cout << "\n============================================================\n";
     if (failed == 0) {
@@ -1209,6 +1254,37 @@ int main(int argc, char* argv[]) {
                                             cliOptions.localInstall);
             return 0;
         }
+        if (cliOptions.mode == CliMode::ModuleManage) {
+            const std::filesystem::path installRoot = cliOptions.localInstall
+                ? (projectConfig.projectRoot / ".rq_modules" / "native")
+                : RayQuiroUserPaths::systemModulesRoot();
+            if (cliOptions.moduleAction == "list" || cliOptions.moduleAction == "ls") {
+                return RayQuiroCliServices::listNativeModules({
+                    exeRoot / "modules",
+                    projectConfig.projectRoot / "modules",
+                    projectConfig.projectRoot / ".rq_modules" / "native",
+                    RayQuiroUserPaths::rqioHome() / "modules",
+                    RayQuiroUserPaths::systemModulesRoot()
+                });
+            }
+            if (cliOptions.moduleAction == "install" || cliOptions.moduleAction == "add") {
+                if (cliOptions.moduleName.empty()) {
+                    throw std::runtime_error("Usage: rqio module install <rayquiro.module> [--local]");
+                }
+                std::string spec = cliOptions.moduleName;
+                if (spec.rfind("rayquiro.", 0) != 0) {
+                    spec = "rayquiro." + spec;
+                }
+                return RayQuiroCliServices::installNativeModule(spec, installRoot);
+            }
+            if (cliOptions.moduleAction == "remove" || cliOptions.moduleAction == "rm") {
+                if (cliOptions.moduleName.empty()) {
+                    throw std::runtime_error("Usage: rqio module remove <module> [--local]");
+                }
+                return RayQuiroCliServices::removeNativeModule(cliOptions.moduleName, installRoot);
+            }
+            throw std::runtime_error("Usage: rqio module <install|list|remove> [name] [--local]");
+        }
         if (cliOptions.mode == CliMode::SelfUpdate) {
             return RayQuiroCliServices::selfUpdate(
                 exePath,
@@ -1216,6 +1292,14 @@ int main(int argc, char* argv[]) {
                 cliOptions.checkOnly);
         }
         if (cliOptions.mode == CliMode::Format) {
+            if (cliOptions.formatCheck) {
+                if (!Formatter::checkFile(cliOptions.inputPath)) {
+                    Log::error("File is not formatted: " + cliOptions.inputPath.string());
+                    return 1;
+                }
+                Log::status("Formatted", cliOptions.inputPath.string() + " (ok)");
+                return 0;
+            }
             Formatter::formatFile(cliOptions.inputPath);
             Log::status("Formatted", cliOptions.inputPath.string());
             return 0;

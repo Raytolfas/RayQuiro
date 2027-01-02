@@ -17,7 +17,9 @@
 
 class BytecodePackage {
 public:
-    static constexpr std::uint32_t kVersion = 1;
+    static constexpr std::uint32_t kVersion = 2;
+    static constexpr std::uint32_t kMaxPayloadBytes = 128u * 1024u * 1024u;
+    static constexpr std::uint32_t kMaxElements = 16u * 1024u * 1024u;
 
     static void writeToFile(const BytecodeProgram& program, const std::filesystem::path& path) {
         std::vector<std::uint8_t> payload = serializeProgram(program);
@@ -39,6 +41,9 @@ public:
         if (!payload.empty()) {
             output.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
         }
+        if (!output) {
+            throw std::runtime_error("Failed writing bytecode package: " + path.string());
+        }
     }
 
     static BytecodeProgram readFromFile(const std::filesystem::path& path) {
@@ -54,7 +59,7 @@ public:
         }
 
         const std::uint32_t version = readRaw<std::uint32_t>(input);
-        if (version != kVersion) {
+        if (version != 1 && version != kVersion) {
             throw std::runtime_error("Unsupported bytecode package version: " + std::to_string(version));
         }
 
@@ -62,6 +67,10 @@ public:
         const std::uint32_t key = readRaw<std::uint32_t>(input);
         const std::uint32_t payloadSize = readRaw<std::uint32_t>(input);
         const std::uint32_t checksum = readRaw<std::uint32_t>(input);
+
+        if (payloadSize > kMaxPayloadBytes) {
+            throw std::runtime_error("Bytecode package payload exceeds size limit.");
+        }
 
         std::vector<std::uint8_t> payload(payloadSize);
         if (payloadSize > 0) {
@@ -80,7 +89,7 @@ public:
         }
 
         Reader reader(payload);
-        return deserializeProgram(reader);
+        return deserializeProgram(reader, version);
     }
 
 private:
@@ -131,9 +140,13 @@ private:
             return value;
         }
 
+        std::size_t remaining() const {
+            return offset_ <= data_.size() ? (data_.size() - offset_) : 0;
+        }
+
     private:
         void require(std::size_t size) {
-            if (offset_ + size > data_.size()) {
+            if (size > data_.size() - offset_) {
                 throw std::runtime_error("Corrupted bytecode package.");
             }
         }
@@ -212,13 +225,16 @@ private:
         return std::move(writer.bytes);
     }
 
-    static BytecodeProgram deserializeProgram(Reader& reader) {
+    static BytecodeProgram deserializeProgram(Reader& reader, std::uint32_t version) {
         BytecodeProgram program;
-        program.entry = readFunction(reader);
+        program.entry = readFunction(reader, version);
 
         const std::uint32_t functionCount = reader.readPod<std::uint32_t>();
+        if (functionCount > kMaxElements || functionCount > reader.remaining()) {
+            throw std::runtime_error("Corrupted bytecode function count.");
+        }
         for (std::uint32_t i = 0; i < functionCount; ++i) {
-            BytecodeFunction function = readFunction(reader);
+            BytecodeFunction function = readFunction(reader, version);
             program.functions[function.name] = std::move(function);
         }
 
@@ -227,6 +243,8 @@ private:
 
     static void writeFunction(Writer& writer, const BytecodeFunction& function) {
         writer.writeString(function.name);
+        writer.writePod(static_cast<std::int32_t>(function.localCount));
+        writer.writePod(static_cast<std::uint8_t>(function.isVariadic ? 1 : 0));
         writer.writePod(static_cast<std::uint32_t>(function.params.size()));
         for (const auto& param : function.params) {
             writer.writeString(param);
@@ -239,23 +257,42 @@ private:
             writer.writePod(instruction.b);
         }
 
+        writer.writePod(static_cast<std::uint32_t>(function.lines.size()));
+        for (int line : function.lines) {
+            writer.writePod(static_cast<std::int32_t>(line));
+        }
+
         writer.writePod(static_cast<std::uint32_t>(function.constants.size()));
         for (const auto& constant : function.constants) {
             writeValue(writer, constant);
         }
     }
 
-    static BytecodeFunction readFunction(Reader& reader) {
+    static BytecodeFunction readFunction(Reader& reader, std::uint32_t version) {
         BytecodeFunction function;
         function.name = reader.readString();
 
+        if (version >= 2) {
+            function.localCount = reader.readPod<std::int32_t>();
+            if (function.localCount < 0) {
+                throw std::runtime_error("Corrupted bytecode localCount.");
+            }
+            function.isVariadic = reader.readPod<std::uint8_t>() != 0;
+        }
+
         const std::uint32_t paramCount = reader.readPod<std::uint32_t>();
+        if (paramCount > kMaxElements || paramCount > reader.remaining()) {
+            throw std::runtime_error("Corrupted bytecode parameter count.");
+        }
         function.params.reserve(paramCount);
         for (std::uint32_t i = 0; i < paramCount; ++i) {
             function.params.push_back(reader.readString());
         }
 
         const std::uint32_t codeCount = reader.readPod<std::uint32_t>();
+        if (codeCount > kMaxElements || static_cast<std::size_t>(codeCount) * 9u > reader.remaining()) {
+            throw std::runtime_error("Corrupted bytecode instruction count.");
+        }
         function.code.reserve(codeCount);
         for (std::uint32_t i = 0; i < codeCount; ++i) {
             Instruction instruction;
@@ -265,10 +302,38 @@ private:
             function.code.push_back(instruction);
         }
 
+        if (version >= 2) {
+            const std::uint32_t lineCount = reader.readPod<std::uint32_t>();
+            if (lineCount > kMaxElements || static_cast<std::size_t>(lineCount) * sizeof(std::int32_t) > reader.remaining()) {
+                throw std::runtime_error("Corrupted bytecode line table.");
+            }
+            function.lines.reserve(lineCount);
+            for (std::uint32_t i = 0; i < lineCount; ++i) {
+                function.lines.push_back(reader.readPod<std::int32_t>());
+            }
+        }
+
         const std::uint32_t constantCount = reader.readPod<std::uint32_t>();
+        if (constantCount > kMaxElements || constantCount > reader.remaining()) {
+            throw std::runtime_error("Corrupted bytecode constant count.");
+        }
         function.constants.reserve(constantCount);
         for (std::uint32_t i = 0; i < constantCount; ++i) {
             function.constants.push_back(readValue(reader));
+        }
+
+        if (version < 2) {
+            int maxSlot = static_cast<int>(function.params.size());
+            for (const auto& inst : function.code) {
+                if (inst.op == OpCode::GetLocal || inst.op == OpCode::SetLocal ||
+                    inst.op == OpCode::SetLocalIndex || inst.op == OpCode::AppendLocal ||
+                    inst.op == OpCode::AppendObjLocal) {
+                    if (inst.a + 1 > maxSlot) {
+                        maxSlot = inst.a + 1;
+                    }
+                }
+            }
+            function.localCount = maxSlot;
         }
 
         return function;

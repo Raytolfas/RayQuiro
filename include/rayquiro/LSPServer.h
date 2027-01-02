@@ -20,6 +20,8 @@
 #include "Lexer.h"
 #include "Parser.h"
 #include "TypeChecker.h"
+#include "Formatter.h"
+#include "Version.h"
 
 class LSPServer {
     std::unordered_map<std::string, std::string> documents_;
@@ -544,10 +546,49 @@ class LSPServer {
 
         if (target == "fs") {
             items.push_back(makeCompletionItem("read", 3, "fs.read(path) -> string", "Read text file"));
-            items.push_back(makeCompletionItem("write", 3, "fs.write(path, text) -> null", "Write text file"));
-            items.push_back(makeCompletionItem("exists", 3, "fs.exists(path) -> bool", "Check if file exists"));
-            items.push_back(makeCompletionItem("remove", 3, "fs.remove(path) -> null", "Remove file"));
-            items.push_back(makeCompletionItem("mkdir", 3, "fs.mkdir(path) -> null", "Create directory"));
+            items.push_back(makeCompletionItem("read_bytes", 3, "fs.read_bytes(path) -> Buffer", "Read binary file"));
+            items.push_back(makeCompletionItem("write", 3, "fs.write(path, text) -> bool", "Write text file"));
+            items.push_back(makeCompletionItem("write_bytes", 3, "fs.write_bytes(path, buf) -> bool", "Write binary file"));
+            items.push_back(makeCompletionItem("append", 3, "fs.append(path, text) -> bool", "Append text to file"));
+            items.push_back(makeCompletionItem("exists", 3, "fs.exists(path) -> bool", "Check if path exists"));
+            items.push_back(makeCompletionItem("is_file", 3, "fs.is_file(path) -> bool", "Check if path is a file"));
+            items.push_back(makeCompletionItem("is_dir", 3, "fs.is_dir(path) -> bool", "Check if path is a directory"));
+            items.push_back(makeCompletionItem("stat", 3, "fs.stat(path) -> object", "Get file metadata"));
+            items.push_back(makeCompletionItem("rename", 3, "fs.rename(old, new) -> bool", "Rename or move path"));
+            items.push_back(makeCompletionItem("remove", 3, "fs.remove(path) -> number", "Remove file or directory"));
+            items.push_back(makeCompletionItem("mkdir", 3, "fs.mkdir(path) -> bool", "Create directory"));
+            items.push_back(makeCompletionItem("readdir", 3, "fs.readdir(path) -> array", "List directory entries"));
+            items.push_back(makeCompletionItem("walk", 3, "fs.walk(root?) -> array", "Recursively list paths under root"));
+            items.push_back(makeCompletionItem("glob", 3, "fs.glob(pattern, root?) -> array", "Match paths recursively using wildcards"));
+            items.push_back(makeCompletionItem("temp_file", 3, "fs.temp_file(prefix?, suffix?) -> string", "Create a unique temporary file"));
+            items.push_back(makeCompletionItem("chmod", 3, "fs.chmod(path, mode) -> bool", "Replace file permission bits"));
+            return items;
+        }
+
+        if (target == "url") {
+            items.push_back(makeCompletionItem("encode", 3, "url.encode(text) -> string", "Percent-encode a string"));
+            items.push_back(makeCompletionItem("decode", 3, "url.decode(text) -> string", "Decode percent-encoded string"));
+            items.push_back(makeCompletionItem("parse", 3, "url.parse(raw_url) -> object", "Parse URL components"));
+            return items;
+        }
+
+        if (target == "http") {
+            items.push_back(makeCompletionItem("get", 3, "http.get(url, headers?, timeoutMs?) -> object", "Send HTTP GET request"));
+            items.push_back(makeCompletionItem("post", 3, "http.post(url, body?, headers?, timeoutMs?) -> object", "Send HTTP POST request"));
+            items.push_back(makeCompletionItem("put", 3, "http.put(url, body?, headers?, timeoutMs?) -> object", "Send HTTP PUT request"));
+            items.push_back(makeCompletionItem("patch", 3, "http.patch(url, body?, headers?, timeoutMs?) -> object", "Send HTTP PATCH request"));
+            items.push_back(makeCompletionItem("delete", 3, "http.delete(url, headers?, timeoutMs?) -> object", "Send HTTP DELETE request"));
+            items.push_back(makeCompletionItem("request", 3, "http.request(method, url, headers?, body?, timeoutMs?) -> object", "Send custom HTTP request"));
+            return items;
+        }
+
+        if (target == "net") {
+            items.push_back(makeCompletionItem("tcp_listen", 3, "net.tcp_listen(port, host?) -> handle", "Bind and listen on TCP socket"));
+            items.push_back(makeCompletionItem("tcp_accept", 3, "net.tcp_accept(serverHandle, timeoutMs?) -> handle", "Accept TCP client connection"));
+            items.push_back(makeCompletionItem("tcp_connect", 3, "net.tcp_connect(host, port, timeoutMs?) -> handle", "Connect to TCP server"));
+            items.push_back(makeCompletionItem("tcp_send", 3, "net.tcp_send(handle, data) -> bool", "Send data over TCP socket"));
+            items.push_back(makeCompletionItem("tcp_recv", 3, "net.tcp_recv(handle, maxBytes?) -> string", "Receive data from TCP socket"));
+            items.push_back(makeCompletionItem("tcp_close", 3, "net.tcp_close(handle) -> bool", "Close TCP socket handle"));
             return items;
         }
 
@@ -588,9 +629,12 @@ class LSPServer {
             items.push_back(makeCompletionItem("md5", 3, "crypto.md5(str) -> string", "Compute MD5 hex digest"));
             items.push_back(makeCompletionItem("base64_encode", 3, "crypto.base64_encode(str) -> string", "Encode string to Base64"));
             items.push_back(makeCompletionItem("base64_decode", 3, "crypto.base64_decode(b64) -> string", "Decode Base64 string"));
-            items.push_back(makeCompletionItem("uuid", 3, "crypto.uuid() -> string", "Generate UUID v4"));
+            items.push_back(makeCompletionItem("hex_encode", 3, "crypto.hex_encode(str) -> string", "Encode bytes/string to lowercase hex"));
+            items.push_back(makeCompletionItem("hex_decode", 3, "crypto.hex_decode(hex) -> string", "Decode hex string"));
+            items.push_back(makeCompletionItem("constant_time_eq", 3, "crypto.constant_time_eq(a, b) -> bool", "Constant-time string comparison"));
+            items.push_back(makeCompletionItem("uuid", 3, "crypto.uuid() -> string", "Generate UUID v4 from OS CSPRNG"));
             items.push_back(makeCompletionItem("hmac_sha256", 3, "crypto.hmac_sha256(msg, key) -> string", "Compute HMAC-SHA256 hex digest"));
-            items.push_back(makeCompletionItem("random_bytes", 3, "crypto.random_bytes(n) -> string", "Generate random hex bytes"));
+            items.push_back(makeCompletionItem("random_bytes", 3, "crypto.random_bytes(n) -> string", "Generate OS CSPRNG hex bytes"));
             return items;
         }
 
@@ -598,6 +642,9 @@ class LSPServer {
             items.push_back(makeCompletionItem("cwd", 3, "process.cwd() -> string", "Current working directory"));
             items.push_back(makeCompletionItem("pid", 3, "process.pid() -> number", "Current process ID"));
             items.push_back(makeCompletionItem("args", 3, "process.args() -> array", "Command-line arguments"));
+            items.push_back(makeCompletionItem("exe_dir", 3, "process.exe_dir() -> string", "Executable directory"));
+            items.push_back(makeCompletionItem("run", 3, "process.run(cmd) -> number", "Run shell command and return exit code"));
+            items.push_back(makeCompletionItem("exec", 3, "process.exec(cmd, args?) -> object", "Run executable without shell"));
             items.push_back(makeCompletionItem("exit", 3, "process.exit([code]) -> null", "Terminate process with exit code"));
             return items;
         }
@@ -637,8 +684,10 @@ class LSPServer {
         }
 
         if (target == "random") {
-            items.push_back(makeCompletionItem("random", 3, "random.random() -> number", "Random float [0, 1)"));
-            items.push_back(makeCompletionItem("int", 3, "random.int(min, max) -> number", "Random integer"));
+            items.push_back(makeCompletionItem("float", 3, "random.float(min?, max?) -> number", "Random float in [min, max)"));
+            items.push_back(makeCompletionItem("range", 3, "random.range(start, stop?, step?) -> number", "Random integer in [start, stop)"));
+            items.push_back(makeCompletionItem("bool", 3, "random.bool(probability?) -> bool", "Random boolean"));
+            items.push_back(makeCompletionItem("seed", 3, "random.seed(seed) -> null", "Seed shared thread-local generator"));
             items.push_back(makeCompletionItem("choice", 3, "random.choice(arr) -> value", "Random choice"));
             items.push_back(makeCompletionItem("shuffle", 3, "random.shuffle(arr) -> array", "Shuffle array"));
             return items;
@@ -972,6 +1021,136 @@ class LSPServer {
         return result;
     }
 
+    dap::json handleFormatting(const std::string& uri) {
+        auto it = documents_.find(uri);
+        if (it == documents_.end()) return dap::json::array();
+        const std::string& text = it->second;
+        const std::string formatted = Formatter::formatSource(text);
+        if (formatted == text) return dap::json::array();
+
+        int endLine = 0;
+        int endChar = 0;
+        for (char c : text) {
+            if (c == '\n') { endLine++; endChar = 0; }
+            else { endChar++; }
+        }
+        dap::json startPos;
+        startPos["line"] = 0;
+        startPos["character"] = 0;
+        dap::json endPos;
+        endPos["line"] = endLine;
+        endPos["character"] = endChar;
+        dap::json range;
+        range["start"] = startPos;
+        range["end"] = endPos;
+        dap::json edit;
+        edit["range"] = range;
+        edit["newText"] = formatted;
+        dap::json edits = dap::json::array();
+        edits.push_back(edit);
+        return edits;
+    }
+
+    dap::json handleDocumentSymbols(const std::string& uri) {
+        dap::json result = dap::json::array();
+        auto it = documents_.find(uri);
+        if (it == documents_.end()) return result;
+        try {
+            Lexer lexer(it->second);
+            auto tokens = lexer.tokenize();
+            Parser parser(tokens);
+            auto program = parser.parse();
+            auto pushSym = [&](const std::string& name, int kind, int line, int col) {
+                int l = std::max(0, line - 1);
+                int c = std::max(0, col - 1);
+                dap::json pos;
+                pos["line"] = l;
+                pos["character"] = c;
+                dap::json endPos;
+                endPos["line"] = l;
+                endPos["character"] = c + static_cast<int>(name.size());
+                dap::json range;
+                range["start"] = pos;
+                range["end"] = endPos;
+                dap::json sym;
+                sym["name"] = name;
+                sym["kind"] = kind;
+                sym["range"] = range;
+                sym["selectionRange"] = range;
+                result.push_back(sym);
+            };
+            for (const auto& s : program->statements) {
+                Stmt* raw = s.get();
+                if (auto exp = dynamic_cast<ExportStmt*>(raw)) raw = exp->declaration.get();
+                if (auto fn = dynamic_cast<FunctionStmt*>(raw)) pushSym(fn->name, 12, fn->line, fn->col);
+                else if (auto st = dynamic_cast<StructStmt*>(raw)) pushSym(st->name, 23, st->line, st->col);
+                else if (auto en = dynamic_cast<EnumStmt*>(raw)) pushSym(en->name, 10, en->line, en->col);
+                else if (auto iface = dynamic_cast<InterfaceStmt*>(raw)) pushSym(iface->name, 11, iface->line, iface->col);
+                else if (auto v = dynamic_cast<VarStmt*>(raw)) pushSym(v->name, v->isConst ? 14 : 13, v->line, v->col);
+            }
+        } catch (...) {
+        }
+        return result;
+    }
+
+    std::string wordAtPosition(const std::string& text, int targetLine, int targetChar) {
+        int line = 0;
+        size_t pos = 0;
+        while (line < targetLine && pos < text.size()) {
+            if (text[pos] == '\n') line++;
+            pos++;
+        }
+        size_t lineStart = pos;
+        size_t lineEnd = text.find('\n', lineStart);
+        if (lineEnd == std::string::npos) lineEnd = text.size();
+        size_t idx = std::min(lineStart + static_cast<size_t>(std::max(0, targetChar)), lineEnd);
+        auto isWord = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+        size_t start = idx;
+        while (start > lineStart && isWord(text[start - 1])) start--;
+        size_t end = idx;
+        while (end < lineEnd && isWord(text[end])) end++;
+        return text.substr(start, end - start);
+    }
+
+    dap::json handleDefinition(const std::string& uri, int line, int character) {
+        auto it = documents_.find(uri);
+        if (it == documents_.end()) return dap::json();
+        std::string symbol = wordAtPosition(it->second, line, character);
+        if (symbol.empty()) return dap::json();
+        try {
+            Lexer lexer(it->second);
+            auto tokens = lexer.tokenize();
+            Parser parser(tokens);
+            auto program = parser.parse();
+            auto makeLoc = [&](int l, int c) {
+                dap::json startPos;
+                startPos["line"] = std::max(0, l - 1);
+                startPos["character"] = std::max(0, c - 1);
+                dap::json endPos;
+                endPos["line"] = std::max(0, l - 1);
+                endPos["character"] = std::max(0, c - 1) + static_cast<int>(symbol.size());
+                dap::json range;
+                range["start"] = startPos;
+                range["end"] = endPos;
+                dap::json loc;
+                loc["uri"] = uri;
+                loc["range"] = range;
+                return loc;
+            };
+            for (const auto& s : program->statements) {
+                Stmt* raw = s.get();
+                if (auto exp = dynamic_cast<ExportStmt*>(raw)) raw = exp->declaration.get();
+                if (auto fn = dynamic_cast<FunctionStmt*>(raw)) { if (fn->name == symbol) return makeLoc(fn->line, fn->col); }
+                else if (auto st = dynamic_cast<StructStmt*>(raw)) { if (st->name == symbol) return makeLoc(st->line, st->col); }
+                else if (auto en = dynamic_cast<EnumStmt*>(raw)) { if (en->name == symbol) return makeLoc(en->line, en->col); }
+                else if (auto iface = dynamic_cast<InterfaceStmt*>(raw)) { if (iface->name == symbol) return makeLoc(iface->line, iface->col); }
+                else if (auto v = dynamic_cast<VarStmt*>(raw)) { if (v->name == symbol) return makeLoc(v->line, v->col); }
+            }
+        } catch (...) {
+        }
+        return dap::json();
+    }
+
 public:
     int run() {
 #ifdef _WIN32
@@ -1004,11 +1183,14 @@ public:
                 completion["triggerCharacters"] = triggers;
                 capabilities["completionProvider"] = completion;
                 capabilities["hoverProvider"] = true;
+                capabilities["documentFormattingProvider"] = true;
+                capabilities["documentSymbolProvider"] = true;
+                capabilities["definitionProvider"] = true;
                 result["capabilities"] = capabilities;
 
                 dap::json serverInfo;
                 serverInfo["name"] = "rayquiro-lsp";
-                serverInfo["version"] = "1.6.0";
+                serverInfo["version"] = RQIO_VERSION_FULL;
                 result["serverInfo"] = serverInfo;
 
                 sendResponse(id, result);
@@ -1060,6 +1242,29 @@ public:
                     int line = msg["params"]["position"].value("line", 0);
                     int character = msg["params"]["position"].value("character", 0);
                     sendResponse(id, handleHover(uri, line, character));
+                } else {
+                    sendResponse(id, dap::json());
+                }
+            } else if (method == "textDocument/formatting") {
+                if (msg.contains("params")) {
+                    std::string uri = msg["params"]["textDocument"].value("uri", std::string(""));
+                    sendResponse(id, handleFormatting(uri));
+                } else {
+                    sendResponse(id, dap::json::array());
+                }
+            } else if (method == "textDocument/documentSymbol") {
+                if (msg.contains("params")) {
+                    std::string uri = msg["params"]["textDocument"].value("uri", std::string(""));
+                    sendResponse(id, handleDocumentSymbols(uri));
+                } else {
+                    sendResponse(id, dap::json::array());
+                }
+            } else if (method == "textDocument/definition") {
+                if (msg.contains("params")) {
+                    std::string uri = msg["params"]["textDocument"].value("uri", std::string(""));
+                    int line = msg["params"]["position"].value("line", 0);
+                    int character = msg["params"]["position"].value("character", 0);
+                    sendResponse(id, handleDefinition(uri, line, character));
                 } else {
                     sendResponse(id, dap::json());
                 }

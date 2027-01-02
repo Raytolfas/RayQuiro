@@ -32,12 +32,27 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <io.h>
 #else
 #include <dlfcn.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#endif
+#ifdef __linux__
+#include <sys/random.h>
 #endif
 #endif
 
@@ -47,7 +62,10 @@
 #endif
 
 #include "BuiltinModules.h"
+#include "Hash.h"
+#include "NativeModuleABI.h"
 #include "UserPaths.h"
+#include "Version.h"
 #include "WasmSandbox.h"
 #include "Arena.h"
 
@@ -69,7 +87,11 @@ public:
         globals_["math.inf"] = VMValue(std::numeric_limits<double>::infinity());
         globals_["math.nan"] = VMValue(std::numeric_limits<double>::quiet_NaN());
         stack_.clear();
-        return execute(program, program.entry, {});
+        try {
+            return execute(program, program.entry, {});
+        } catch (const VMException& e) {
+            throw std::runtime_error(e.formatWithTrace());
+        }
     }
 
     VMValue runPreservingState(const BytecodeProgram& program) {
@@ -81,7 +103,11 @@ public:
             globals_["math.nan"] = VMValue(std::numeric_limits<double>::quiet_NaN());
         }
         stack_.clear();
-        return execute(program, program.entry, {});
+        try {
+            return execute(program, program.entry, {});
+        } catch (const VMException& e) {
+            throw std::runtime_error(e.formatWithTrace());
+        }
     }
 
     const std::unordered_map<std::string, VMValue>& getGlobals() const {
@@ -93,6 +119,28 @@ public:
     }
 
 private:
+    struct VMException : std::runtime_error {
+        std::string rawMessage;
+        std::vector<std::string> frames;
+
+        VMException(std::string msg, std::string frameDesc)
+            : std::runtime_error(msg), rawMessage(std::move(msg)) {
+            if (!frameDesc.empty()) {
+                frames.push_back(std::move(frameDesc));
+            }
+        }
+
+        std::string formatWithTrace() const {
+            if (frames.empty()) return rawMessage;
+            std::ostringstream oss;
+            oss << rawMessage;
+            for (const auto& f : frames) {
+                oss << "\n  at " << f;
+            }
+            return oss.str();
+        }
+    };
+
     struct CatchFrame {
         std::size_t catch_addr;
         std::string error_var;
@@ -726,18 +774,36 @@ private:
                 break;
             }
             }
+        } catch (VMException& e) {
+            if (!frame.catchStack.empty()) {
+                CatchFrame cf = frame.catchStack.back();
+                frame.catchStack.pop_back();
+                if (!cf.error_var.empty()) {
+                    globals_[cf.error_var] = VMValue(e.rawMessage);
+                }
+                frame.ip = cf.catch_addr;
+            } else {
+                const std::size_t instIdx = frame.ip > 0 ? frame.ip - 1 : 0;
+                const int line = (instIdx < frame.function->lines.size()) ? frame.function->lines[instIdx] : 0;
+                const std::string desc = frame.function->name + (line > 0 ? (":" + std::to_string(line)) : "");
+                if (!desc.empty()) {
+                    e.frames.push_back(desc);
+                }
+                throw;
+            }
         } catch (const std::exception& e) {
             if (!frame.catchStack.empty()) {
-
                 CatchFrame cf = frame.catchStack.back();
                 frame.catchStack.pop_back();
                 if (!cf.error_var.empty()) {
                     globals_[cf.error_var] = VMValue(std::string(e.what()));
                 }
                 frame.ip = cf.catch_addr;
-
             } else {
-                throw;
+                const std::size_t instIdx = frame.ip > 0 ? frame.ip - 1 : 0;
+                const int line = (instIdx < frame.function->lines.size()) ? frame.function->lines[instIdx] : 0;
+                const std::string desc = frame.function->name + (line > 0 ? (":" + std::to_string(line)) : "");
+                throw VMException(e.what(), desc);
             }
         }
         }
@@ -837,6 +903,572 @@ private:
     static inline std::mutex vmMutexRegistryLock_;
     static inline std::atomic<int64_t> vmMutexCounter_{0};
 
+    static std::filesystem::path vmExeDir() {
+#ifdef _WIN32
+        wchar_t buf[32768] = {};
+        DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+        if (len > 0 && len < static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]))) {
+            return std::filesystem::path(std::wstring(buf, len)).parent_path();
+        }
+#elif defined(__APPLE__)
+        uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size);
+        if (size > 0) {
+            std::string buf(size, '\0');
+            if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+                return std::filesystem::path(buf.c_str()).parent_path();
+            }
+        }
+#else
+        char buf[4096] = {0};
+        ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (len > 0) return std::filesystem::path(std::string(buf, static_cast<size_t>(len))).parent_path();
+#endif
+        return std::filesystem::current_path();
+    }
+
+    static std::mt19937& vmRng() {
+        thread_local std::mt19937 rng([]() {
+            std::random_device rd;
+            uint32_t seed = static_cast<uint32_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+            return rd() ^ seed;
+        }());
+        return rng;
+    }
+
+    static void fillCsprngBytes(uint8_t* out, size_t count) {
+        if (count == 0) return;
+#ifdef _WIN32
+        using BCryptGenRandomFn = long (__stdcall *)(void*, unsigned char*, unsigned long, unsigned long);
+        static BCryptGenRandomFn fn = []() -> BCryptGenRandomFn {
+            HMODULE bcrypt = LoadLibraryA("bcrypt.dll");
+            if (!bcrypt) return nullptr;
+            return reinterpret_cast<BCryptGenRandomFn>(GetProcAddress(bcrypt, "BCryptGenRandom"));
+        }();
+        if (!fn || fn(nullptr, out, static_cast<unsigned long>(count), 0x00000002UL) != 0) {
+            throw std::runtime_error("OS CSPRNG (BCryptGenRandom) failed");
+        }
+#elif defined(__APPLE__)
+        arc4random_buf(out, count);
+#elif defined(__linux__)
+        size_t offset = 0;
+        while (offset < count) {
+            ssize_t n = getrandom(out + offset, count - offset, 0);
+            if (n > 0) {
+                offset += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            std::ifstream urandom("/dev/urandom", std::ios::binary);
+            if (!urandom) throw std::runtime_error("OS CSPRNG (/dev/urandom) unavailable");
+            urandom.read(reinterpret_cast<char*>(out + offset), static_cast<std::streamsize>(count - offset));
+            if (urandom.gcount() <= 0) throw std::runtime_error("OS CSPRNG read failed");
+            offset += static_cast<size_t>(urandom.gcount());
+        }
+#else
+        std::ifstream urandom("/dev/urandom", std::ios::binary);
+        if (!urandom) throw std::runtime_error("OS CSPRNG (/dev/urandom) unavailable");
+        urandom.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(count));
+        if (static_cast<size_t>(urandom.gcount()) != count) throw std::runtime_error("OS CSPRNG read failed");
+#endif
+    }
+
+    static inline std::mutex vmSocketMutex_;
+    static inline std::unordered_map<int, SOCKET> vmSockets_;
+    static inline int vmNextSocketHandle_ = 1;
+
+    static int vmRegisterSocket(SOCKET sock) {
+        std::lock_guard<std::mutex> lock(vmSocketMutex_);
+        int handle = vmNextSocketHandle_++;
+        vmSockets_[handle] = sock;
+        return handle;
+    }
+
+    static SOCKET vmLookupSocket(int handle) {
+        std::lock_guard<std::mutex> lock(vmSocketMutex_);
+        auto it = vmSockets_.find(handle);
+        return (it == vmSockets_.end()) ? INVALID_SOCKET : it->second;
+    }
+
+    static bool vmCloseSocket(int handle) {
+        SOCKET sock = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lock(vmSocketMutex_);
+            auto it = vmSockets_.find(handle);
+            if (it == vmSockets_.end()) return false;
+            sock = it->second;
+            vmSockets_.erase(it);
+        }
+        closesocket(sock);
+        return true;
+    }
+
+    static void vmEnsureWsa() {
+#ifdef _WIN32
+        static bool wsaInit = []() {
+            WSADATA wsaData;
+            return WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
+        }();
+        (void)wsaInit;
+#endif
+    }
+
+    static void vmSetSocketTimeout(SOCKET sock, int timeoutMs) {
+        if (timeoutMs <= 0) return;
+#ifdef _WIN32
+        DWORD tv = static_cast<DWORD>(timeoutMs);
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        struct timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    }
+
+    static SOCKET vmConnectTcp(const std::string& host, int port, int timeoutMs) {
+        vmEnsureWsa();
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res = nullptr;
+        const std::string portStr = std::to_string(port);
+        if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
+            return INVALID_SOCKET;
+        }
+        SOCKET connected = INVALID_SOCKET;
+        for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
+            SOCKET s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+            if (s == INVALID_SOCKET) continue;
+            vmSetSocketTimeout(s, timeoutMs);
+            if (connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) != SOCKET_ERROR) {
+                connected = s;
+                break;
+            }
+            closesocket(s);
+        }
+        freeaddrinfo(res);
+        return connected;
+    }
+
+    static std::string vmUrlEncode(const std::string& input) {
+        static const char* kHex = "0123456789ABCDEF";
+        std::string out;
+        out.reserve(input.size());
+        for (unsigned char c : input) {
+            if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                out.push_back(static_cast<char>(c));
+            } else {
+                out.push_back('%');
+                out.push_back(kHex[(c >> 4) & 0x0F]);
+                out.push_back(kHex[c & 0x0F]);
+            }
+        }
+        return out;
+    }
+
+    static std::string vmUrlDecode(const std::string& input) {
+        std::string out;
+        out.reserve(input.size());
+        for (size_t i = 0; i < input.size(); ++i) {
+            if (input[i] == '+') {
+                out.push_back(' ');
+            } else if (input[i] == '%' && i + 2 < input.size()) {
+                int hi = RayQuiroHash::hexNibble(input[i + 1]);
+                int lo = RayQuiroHash::hexNibble(input[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back(static_cast<char>((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+                out.push_back(input[i]);
+            } else {
+                out.push_back(input[i]);
+            }
+        }
+        return out;
+    }
+
+    static VMValue::Object vmUrlParse(const std::string& rawUrl) {
+        VMValue::Object res;
+        std::string rest = rawUrl;
+        std::string scheme;
+        size_t schemeEnd = rest.find("://");
+        if (schemeEnd != std::string::npos) {
+            scheme = rest.substr(0, schemeEnd);
+            rest = rest.substr(schemeEnd + 3);
+        }
+        std::string fragment;
+        size_t hashPos = rest.find('#');
+        if (hashPos != std::string::npos) {
+            fragment = rest.substr(hashPos + 1);
+            rest = rest.substr(0, hashPos);
+        }
+        std::string query;
+        size_t qPos = rest.find('?');
+        if (qPos != std::string::npos) {
+            query = rest.substr(qPos + 1);
+            rest = rest.substr(0, qPos);
+        }
+        std::string hostPort;
+        std::string path = "/";
+        size_t slashPos = rest.find('/');
+        if (slashPos != std::string::npos) {
+            hostPort = rest.substr(0, slashPos);
+            path = rest.substr(slashPos);
+        } else {
+            hostPort = rest;
+        }
+        std::string host = hostPort;
+        int port = (scheme == "https") ? 443 : (scheme == "http" ? 80 : 0);
+        if (!hostPort.empty() && hostPort.front() == '[') {
+            size_t closeB = hostPort.find(']');
+            if (closeB != std::string::npos) {
+                host = hostPort.substr(1, closeB - 1);
+                if (closeB + 1 < hostPort.size() && hostPort[closeB + 1] == ':') {
+                    port = std::atoi(hostPort.substr(closeB + 2).c_str());
+                }
+            }
+        } else {
+            size_t colon = hostPort.rfind(':');
+            if (colon != std::string::npos) {
+                host = hostPort.substr(0, colon);
+                port = std::atoi(hostPort.substr(colon + 1).c_str());
+            }
+        }
+        res["scheme"] = VMValue(scheme);
+        res["host"] = VMValue(host);
+        res["port"] = VMValue(static_cast<double>(port));
+        res["path"] = VMValue(path);
+        res["query"] = VMValue(query);
+        res["fragment"] = VMValue(fragment);
+        return res;
+    }
+
+    static std::string vmDecodeChunked(const std::string& body) {
+        std::string out;
+        size_t pos = 0;
+        while (pos < body.size()) {
+            size_t lineEnd = body.find("\r\n", pos);
+            if (lineEnd == std::string::npos) break;
+            std::string sizeStr = body.substr(pos, lineEnd - pos);
+            size_t semi = sizeStr.find(';');
+            if (semi != std::string::npos) sizeStr = sizeStr.substr(0, semi);
+            size_t chunkSize = 0;
+            try {
+                chunkSize = std::stoull(sizeStr, nullptr, 16);
+            } catch (...) {
+                break;
+            }
+            pos = lineEnd + 2;
+            if (chunkSize == 0) break;
+            if (pos + chunkSize > body.size()) {
+                out.append(body.data() + pos, body.size() - pos);
+                break;
+            }
+            out.append(body.data() + pos, chunkSize);
+            pos += chunkSize + 2;
+        }
+        return out;
+    }
+
+    static VMValue vmHttpRequest(
+        const std::string& method,
+        std::string url,
+        const VMValue::Object& reqHeaders,
+        const std::string& body,
+        int timeoutMs
+    ) {
+        std::string curMethod = method;
+        std::string curBody = body;
+        for (int redirect = 0; redirect < 6; ++redirect) {
+            if (url.rfind("https://", 0) == 0) {
+                throw std::runtime_error("HTTPS/TLS is not yet supported in VM http client: " + url);
+            }
+            if (url.rfind("http://", 0) != 0) {
+                throw std::runtime_error("Unsupported URL scheme: " + url);
+            }
+            auto parsed = vmUrlParse(url);
+            std::string host = std::get<std::string>(parsed["host"].data);
+            int port = static_cast<int>(std::get<double>(parsed["port"].data));
+            std::string path = std::get<std::string>(parsed["path"].data);
+            std::string query = std::get<std::string>(parsed["query"].data);
+            if (!query.empty()) path += "?" + query;
+            if (host.empty() || port <= 0) {
+                throw std::runtime_error("Invalid HTTP URL: " + url);
+            }
+            SOCKET sock = vmConnectTcp(host, port, timeoutMs);
+            if (sock == INVALID_SOCKET) {
+                throw std::runtime_error("Failed to connect to " + host + ":" + std::to_string(port));
+            }
+            std::ostringstream req;
+            req << curMethod << " " << path << " HTTP/1.1\r\n";
+            bool hasHost = false;
+            bool hasContentLength = false;
+            bool hasConnection = false;
+            bool hasAcceptEncoding = false;
+            for (const auto& [hk, hv] : reqHeaders) {
+                std::string lowerK = hk;
+                std::transform(lowerK.begin(), lowerK.end(), lowerK.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lowerK == "host") hasHost = true;
+                else if (lowerK == "content-length") hasContentLength = true;
+                else if (lowerK == "connection") hasConnection = true;
+                else if (lowerK == "accept-encoding") hasAcceptEncoding = true;
+                req << hk << ": " << toString(hv) << "\r\n";
+            }
+            if (!hasHost) {
+                req << "Host: " << host;
+                if (port != 80) req << ":" << port;
+                req << "\r\n";
+            }
+            if (!hasConnection) req << "Connection: close\r\n";
+            if (!hasAcceptEncoding) req << "Accept-Encoding: identity\r\n";
+            if (!curBody.empty() && !hasContentLength) {
+                req << "Content-Length: " << curBody.size() << "\r\n";
+            }
+            req << "\r\n";
+            if (!curBody.empty()) req << curBody;
+            std::string payload = req.str();
+            size_t totalSent = 0;
+            while (totalSent < payload.size()) {
+                int sent = send(sock, payload.data() + totalSent, static_cast<int>(payload.size() - totalSent), 0);
+                if (sent <= 0) {
+                    closesocket(sock);
+                    throw std::runtime_error("Failed sending HTTP request");
+                }
+                totalSent += static_cast<size_t>(sent);
+            }
+            std::string response;
+            char buffer[4096];
+            while (true) {
+                int received = recv(sock, buffer, sizeof(buffer), 0);
+                if (received <= 0) break;
+                response.append(buffer, static_cast<size_t>(received));
+            }
+            closesocket(sock);
+
+            size_t hEnd = response.find("\r\n\r\n");
+            std::string headerBlock = (hEnd != std::string::npos) ? response.substr(0, hEnd) : response;
+            std::string respBody = (hEnd != std::string::npos) ? response.substr(hEnd + 4) : "";
+            std::istringstream hStream(headerBlock);
+            std::string statusLine;
+            std::getline(hStream, statusLine);
+            if (!statusLine.empty() && statusLine.back() == '\r') statusLine.pop_back();
+            std::istringstream sLine(statusLine);
+            std::string httpVer;
+            int statusCode = 0;
+            sLine >> httpVer >> statusCode;
+
+            VMValue::Object respHeaders;
+            std::string location;
+            bool isChunked = false;
+            std::string hLine;
+            while (std::getline(hStream, hLine)) {
+                if (!hLine.empty() && hLine.back() == '\r') hLine.pop_back();
+                size_t col = hLine.find(':');
+                if (col == std::string::npos) continue;
+                std::string k = hLine.substr(0, col);
+                std::string v = hLine.substr(col + 1);
+                while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+                std::string lowerK = k;
+                std::transform(lowerK.begin(), lowerK.end(), lowerK.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                respHeaders[lowerK] = VMValue(v);
+                if (lowerK == "location") location = v;
+                if (lowerK == "transfer-encoding") {
+                    std::string lv = v;
+                    std::transform(lv.begin(), lv.end(), lv.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (lv.find("chunked") != std::string::npos) isChunked = true;
+                }
+            }
+            if ((statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) && !location.empty()) {
+                if (location.rfind("http://", 0) == 0 || location.rfind("https://", 0) == 0) {
+                    url = location;
+                } else if (!location.empty() && location.front() == '/') {
+                    url = "http://" + host + (port != 80 ? (":" + std::to_string(port)) : "") + location;
+                } else {
+                    size_t lastSlash = path.rfind('/');
+                    std::string baseDir = (lastSlash != std::string::npos) ? path.substr(0, lastSlash + 1) : "/";
+                    url = "http://" + host + (port != 80 ? (":" + std::to_string(port)) : "") + baseDir + location;
+                }
+                if (statusCode == 303) {
+                    curMethod = "GET";
+                    curBody.clear();
+                }
+                continue;
+            }
+            if (isChunked) {
+                respBody = vmDecodeChunked(respBody);
+            }
+            VMValue::Object res;
+            res["status"] = VMValue(static_cast<double>(statusCode));
+            res["body"] = VMValue(respBody);
+            res["headers"] = VMValue(respHeaders);
+            res["url"] = VMValue(url);
+            return VMValue(res);
+        }
+        throw std::runtime_error("Too many HTTP redirects");
+    }
+
+    static bool vmGlobMatch(const std::string& pattern, const std::string& text) {
+        size_t pi = 0, ti = 0, star = std::string::npos, match = 0;
+        while (ti < text.size()) {
+            if (pi < pattern.size() && (pattern[pi] == '?' || pattern[pi] == text[ti])) {
+                ++pi; ++ti;
+            } else if (pi < pattern.size() && pattern[pi] == '*') {
+                star = pi++;
+                match = ti;
+            } else if (star != std::string::npos) {
+                pi = star + 1;
+                ti = ++match;
+            } else {
+                return false;
+            }
+        }
+        while (pi < pattern.size() && pattern[pi] == '*') ++pi;
+        return pi == pattern.size();
+    }
+
+    static VMValue vmProcessExec(const std::string& cmd, const std::vector<std::string>& argv) {
+        VMValue::Object result;
+#ifdef _WIN32
+        auto quoteWinArg = [](const std::string& arg) -> std::string {
+            if (arg.empty()) return "\"\"";
+            if (arg.find_first_of(" \t\n\v\"") == std::string::npos) return arg;
+            std::string out = "\"";
+            size_t bs = 0;
+            for (char c : arg) {
+                if (c == '\\') {
+                    ++bs;
+                } else if (c == '"') {
+                    out.append(bs * 2 + 1, '\\');
+                    out.push_back('"');
+                    bs = 0;
+                } else {
+                    out.append(bs, '\\');
+                    bs = 0;
+                    out.push_back(c);
+                }
+            }
+            out.append(bs * 2, '\\');
+            out.push_back('"');
+            return out;
+        };
+        std::string cmdLine = quoteWinArg(cmd);
+        for (const auto& a : argv) {
+            cmdLine += " " + quoteWinArg(a);
+        }
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, cmdLine.c_str(), -1, nullptr, 0);
+        std::wstring wCmdLine(static_cast<size_t>(std::max(1, wlen)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, cmdLine.c_str(), -1, wCmdLine.data(), wlen);
+
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE outRead = nullptr, outWrite = nullptr;
+        HANDLE errRead = nullptr, errWrite = nullptr;
+        if (!CreatePipe(&outRead, &outWrite, &sa, 0) || !CreatePipe(&errRead, &errWrite, &sa, 0)) {
+            if (outRead) CloseHandle(outRead);
+            if (outWrite) CloseHandle(outWrite);
+            throw std::runtime_error("process.exec failed to create pipes");
+        }
+        SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0);
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = outWrite;
+        si.hStdError = errWrite;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        PROCESS_INFORMATION pi{};
+        BOOL ok = CreateProcessW(nullptr, wCmdLine.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+        CloseHandle(outWrite);
+        CloseHandle(errWrite);
+        if (!ok) {
+            CloseHandle(outRead);
+            CloseHandle(errRead);
+            throw std::runtime_error("process.exec failed to launch: " + cmd);
+        }
+        auto drainPipe = [](HANDLE h) -> std::string {
+            std::string data;
+            char buf[4096];
+            DWORD readBytes = 0;
+            while (ReadFile(h, buf, sizeof(buf), &readBytes, nullptr) && readBytes > 0) {
+                data.append(buf, readBytes);
+            }
+            return data;
+        };
+        std::string errStr;
+        std::thread errThread([&]() { errStr = drainPipe(errRead); });
+        std::string outStr = drainPipe(outRead);
+        errThread.join();
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD exitCode = 0;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(outRead);
+        CloseHandle(errRead);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        result["code"] = VMValue(static_cast<double>(exitCode));
+        result["stdout"] = VMValue(outStr);
+        result["stderr"] = VMValue(errStr);
+        return VMValue(result);
+#else
+        int outPipe[2] = {-1, -1};
+        int errPipe[2] = {-1, -1};
+        if (pipe(outPipe) != 0 || pipe(errPipe) != 0) {
+            if (outPipe[0] >= 0) close(outPipe[0]);
+            if (outPipe[1] >= 0) close(outPipe[1]);
+            throw std::runtime_error("process.exec failed to create pipes");
+        }
+        pid_t pid = fork();
+        if (pid < 0) {
+            close(outPipe[0]); close(outPipe[1]);
+            close(errPipe[0]); close(errPipe[1]);
+            throw std::runtime_error("process.exec fork failed");
+        }
+        if (pid == 0) {
+            dup2(outPipe[1], STDOUT_FILENO);
+            dup2(errPipe[1], STDERR_FILENO);
+            close(outPipe[0]); close(outPipe[1]);
+            close(errPipe[0]); close(errPipe[1]);
+            std::vector<char*> cargs;
+            cargs.push_back(const_cast<char*>(cmd.c_str()));
+            for (const auto& a : argv) cargs.push_back(const_cast<char*>(a.c_str()));
+            cargs.push_back(nullptr);
+            execvp(cmd.c_str(), cargs.data());
+            _exit(127);
+        }
+        close(outPipe[1]);
+        close(errPipe[1]);
+        auto drainFd = [](int fd) -> std::string {
+            std::string data;
+            char buf[4096];
+            while (true) {
+                ssize_t n = read(fd, buf, sizeof(buf));
+                if (n <= 0) break;
+                data.append(buf, static_cast<size_t>(n));
+            }
+            return data;
+        };
+        std::string errStr;
+        std::thread errThread([&]() { errStr = drainFd(errPipe[0]); });
+        std::string outStr = drainFd(outPipe[0]);
+        errThread.join();
+        close(outPipe[0]);
+        close(errPipe[0]);
+        int status = 0;
+        waitpid(pid, &status, 0);
+        int exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        result["code"] = VMValue(static_cast<double>(exitCode));
+        result["stdout"] = VMValue(outStr);
+        result["stderr"] = VMValue(errStr);
+        return VMValue(result);
+#endif
+    }
+
 #ifdef RQIO_LITE
     struct VMDynamicModule {
         void* handle = nullptr;
@@ -855,24 +1487,6 @@ private:
 #else
         return ".so";
 #endif
-    }
-
-    static std::filesystem::path vmExeDir() {
-#ifdef _WIN32
-        char buf[MAX_PATH] = {0};
-        DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-        if (len > 0) return std::filesystem::path(std::string(buf, len)).parent_path();
-#elif defined(__APPLE__)
-        uint32_t size = 0;
-        _NSGetExecutablePath(nullptr, &size);
-        std::string buf(size, '\0');
-        if (_NSGetExecutablePath(buf.data(), &size) == 0) return std::filesystem::path(buf.c_str()).parent_path();
-#else
-        char buf[4096] = {0};
-        ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-        if (len > 0) return std::filesystem::path(std::string(buf, static_cast<size_t>(len))).parent_path();
-#endif
-        return std::filesystem::current_path();
     }
 
     static VMDynamicModule& loadVMDynamicModule(const std::string& modName) {
@@ -909,18 +1523,25 @@ private:
             }
         }
         if (mod.handle == nullptr) {
-            throw std::runtime_error("Module '" + modName + "' is not bundled in rqio-lite. Place '" + filename + "' next to rqio or in modules/.");
+            throw std::runtime_error("Module '" + modName + "' is not bundled in rqio-lite. Install it with 'rqio module install rayquiro." + modName + "'.");
         }
+        RayQuiroModuleAbiVersion abiFn = nullptr;
 #ifdef _WIN32
         HMODULE h = reinterpret_cast<HMODULE>(mod.handle);
         mod.invoke = reinterpret_cast<RayQuiroModuleInvoke>(GetProcAddress(h, "rqm_invoke"));
         mod.freeMemory = reinterpret_cast<RayQuiroModuleFree>(GetProcAddress(h, "rqm_free"));
+        abiFn = reinterpret_cast<RayQuiroModuleAbiVersion>(GetProcAddress(h, "rqm_abi_version"));
 #else
         mod.invoke = reinterpret_cast<RayQuiroModuleInvoke>(dlsym(mod.handle, "rqm_invoke"));
         mod.freeMemory = reinterpret_cast<RayQuiroModuleFree>(dlsym(mod.handle, "rqm_free"));
+        abiFn = reinterpret_cast<RayQuiroModuleAbiVersion>(dlsym(mod.handle, "rqm_abi_version"));
 #endif
         if (mod.invoke == nullptr || mod.freeMemory == nullptr) {
             throw std::runtime_error("Module '" + loadedFrom.string() + "' is missing rqm_invoke/rqm_free exports.");
+        }
+        if (abiFn != nullptr && abiFn() != RQIO_MODULE_ABI_VERSION) {
+            throw std::runtime_error("Module '" + loadedFrom.string() + "' ABI version mismatch (expected " +
+                                     std::to_string(RQIO_MODULE_ABI_VERSION) + ", got " + std::to_string(abiFn()) + ").");
         }
         vmDynamicModules_[modName] = mod;
         return vmDynamicModules_[modName];
@@ -2434,35 +3055,7 @@ public:
         }
         if (name == "crypto.sha256" || name == "hash.sha256") {
             if (args.empty()) return VMValue(std::string(""));
-            std::string input = toString(args[0]);
-            auto rotr32 = [](uint32_t x, uint32_t n){ return (x>>n)|(x<<(32-n)); };
-            static const uint32_t K256[64]={
-                0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-                0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-                0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-                0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-                0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-                0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-                0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-                0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-            };
-            std::vector<uint8_t> msg(input.begin(), input.end());
-            uint64_t origBits = msg.size() * 8;
-            msg.push_back(0x80);
-            while ((msg.size() % 64) != 56) msg.push_back(0);
-            for (int i = 7; i >= 0; --i) msg.push_back((origBits >> (i*8)) & 0xFF);
-            uint32_t h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
-            for (size_t c=0; c<msg.size(); c+=64) {
-                uint32_t w[64]={};
-                for (int i=0;i<16;++i) w[i]=(msg[c+i*4]<<24)|(msg[c+i*4+1]<<16)|(msg[c+i*4+2]<<8)|msg[c+i*4+3];
-                for (int i=16;i<64;++i){uint32_t s0=rotr32(w[i-15],7)^rotr32(w[i-15],18)^(w[i-15]>>3);uint32_t s1=rotr32(w[i-2],17)^rotr32(w[i-2],19)^(w[i-2]>>10);w[i]=w[i-16]+s0+w[i-7]+s1;}
-                uint32_t a=h0,b=h1,cc=h2,d=h3,e=h4,f=h5,g=h6,hh=h7;
-                for(int i=0;i<64;++i){uint32_t S1=rotr32(e,6)^rotr32(e,11)^rotr32(e,25);uint32_t ch=(e&f)^(~e&g);uint32_t temp1=hh+S1+ch+K256[i]+w[i];uint32_t S0=rotr32(a,2)^rotr32(a,13)^rotr32(a,22);uint32_t maj=(a&b)^(a&cc)^(b&cc);uint32_t temp2=S0+maj;hh=g;g=f;f=e;e=d+temp1;d=cc;cc=b;b=a;a=temp1+temp2;}
-                h0+=a;h1+=b;h2+=cc;h3+=d;h4+=e;h5+=f;h6+=g;h7+=hh;
-            }
-            std::ostringstream oss; oss<<std::hex<<std::setfill('0');
-            for (auto v:{h0,h1,h2,h3,h4,h5,h6,h7}) oss<<std::setw(8)<<v;
-            return VMValue(oss.str());
+            return VMValue(RayQuiroHash::sha256Hex(toString(args[0])));
         }
         if (name == "crypto.md5") {
             if (args.empty()) return VMValue(std::string(""));
@@ -2506,33 +3099,54 @@ public:
             return VMValue(out);
         }
         if (name == "crypto.uuid") {
-            std::random_device rd; std::mt19937_64 rng(rd()); std::uniform_int_distribution<uint64_t> dist;
-            uint64_t hi=dist(rng),lo=dist(rng);
-            hi=(hi&0xFFFFFFFFFFFF0FFFull)|0x0000000000004000ull;
-            lo=(lo&0x3FFFFFFFFFFFFFFFull)|0x8000000000000000ull;
-            std::ostringstream oss; oss<<std::hex<<std::setfill('0');
-            oss<<std::setw(8)<<((hi>>32)&0xFFFFFFFF)<<"-"<<std::setw(4)<<((hi>>16)&0xFFFF)<<"-"<<std::setw(4)<<(hi&0xFFFF)<<"-"<<std::setw(4)<<((lo>>48)&0xFFFF)<<"-"<<std::setw(12)<<(lo&0xFFFFFFFFFFFFull);
+            uint8_t bytes[16] = {};
+            fillCsprngBytes(bytes, sizeof(bytes));
+            bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0F) | 0x40);
+            bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3F) | 0x80);
+            std::ostringstream oss;
+            oss << std::hex << std::setfill('0');
+            for (size_t i = 0; i < 16; ++i) {
+                if (i == 4 || i == 6 || i == 8 || i == 10) oss << "-";
+                oss << std::setw(2) << static_cast<int>(bytes[i]);
+            }
             return VMValue(oss.str());
         }
         if (name == "crypto.random_bytes") {
             int n = args.empty() ? 16 : static_cast<int>(toNumber(args[0]));
-            if (n<1) n=1; if (n>1024) n=1024;
-            std::random_device rd; std::mt19937 rng(rd()); std::uniform_int_distribution<int> dist(0,255);
-            std::ostringstream oss; oss<<std::hex<<std::setfill('0');
-            for (int i=0;i<n;++i) oss<<std::setw(2)<<dist(rng);
-            return VMValue(oss.str());
+            if (n < 1) throw std::runtime_error("crypto.random_bytes length must be >= 1");
+            if (n > 1048576) throw std::runtime_error("crypto.random_bytes length exceeds 1 MiB limit");
+            std::vector<uint8_t> raw(static_cast<size_t>(n));
+            fillCsprngBytes(raw.data(), raw.size());
+            std::string rawStr(reinterpret_cast<const char*>(raw.data()), raw.size());
+            return VMValue(RayQuiroHash::hexEncode(rawStr));
+        }
+        if (name == "crypto.hex_encode") {
+            if (args.empty()) return VMValue(std::string(""));
+            return VMValue(RayQuiroHash::hexEncode(toString(args[0])));
+        }
+        if (name == "crypto.hex_decode") {
+            if (args.empty()) return VMValue(std::string(""));
+            return VMValue(RayQuiroHash::hexDecode(toString(args[0])));
+        }
+        if (name == "crypto.constant_time_eq") {
+            if (args.size() < 2) return VMValue(false);
+            return VMValue(RayQuiroHash::constantTimeEqual(toString(args[0]), toString(args[1])));
         }
         if (name == "crypto.hmac_sha256") {
             if (args.size() < 2) return VMValue(std::string(""));
-            std::string msg2=toString(args[0]), key2=toString(args[1]);
-            if (key2.size()>64) { auto kv={VMValue(key2)}; key2=toString(*callDefaultBuiltin("crypto.sha256",{VMValue(key2)})); }
-            while (key2.size()<64) key2.push_back('\0');
-            std::string opad(64,'\x5c'), ipad(64,'\x36');
-            for (size_t i=0;i<64;++i){opad[i]^=key2[i];ipad[i]^=key2[i];}
-            std::string inner=toString(*callDefaultBuiltin("crypto.sha256",{VMValue(ipad+msg2)}));
-            std::string inner_bytes;
-            for (size_t i=0;i<inner.size();i+=2) inner_bytes.push_back((char)std::stoi(inner.substr(i,2),nullptr,16));
-            return VMValue(toString(*callDefaultBuiltin("crypto.sha256",{VMValue(opad+inner_bytes)})));
+            std::string msg2 = toString(args[0]);
+            std::string key2 = toString(args[1]);
+            if (key2.size() > 64) {
+                key2 = RayQuiroHash::hexDecode(RayQuiroHash::sha256Hex(key2));
+            }
+            while (key2.size() < 64) key2.push_back('\0');
+            std::string opad(64, '\x5c'), ipad(64, '\x36');
+            for (size_t i = 0; i < 64; ++i) {
+                opad[i] ^= key2[i];
+                ipad[i] ^= key2[i];
+            }
+            std::string innerBytes = RayQuiroHash::hexDecode(RayQuiroHash::sha256Hex(ipad + msg2));
+            return VMValue(RayQuiroHash::sha256Hex(opad + innerBytes));
         }
         if (name == "regex.test") {
             if (args.size() < 2) return VMValue(false);
@@ -2809,6 +3423,66 @@ public:
             if (args.empty()) return VMValue(false);
             std::error_code ec;
             return VMValue(std::filesystem::is_regular_file(std::filesystem::path(toString(args[0])), ec));
+        }
+        if (name == "fs.walk") {
+            std::filesystem::path root = args.empty() ? std::filesystem::current_path() : std::filesystem::path(toString(args[0]));
+            VMValue::Array out;
+            std::error_code ec;
+            if (!std::filesystem::exists(root, ec)) return VMValue(out);
+            for (std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                out.push_back(VMValue(it->path().generic_string()));
+            }
+            return VMValue(out);
+        }
+        if (name == "fs.glob") {
+            if (args.empty()) return VMValue(VMValue::Array{});
+            std::string pattern = toString(args[0]);
+            std::filesystem::path root = args.size() > 1 ? std::filesystem::path(toString(args[1])) : std::filesystem::current_path();
+            VMValue::Array out;
+            std::error_code ec;
+            if (!std::filesystem::exists(root, ec)) return VMValue(out);
+            for (std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::skip_permission_denied, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                std::error_code relEc;
+                std::string rel = std::filesystem::relative(it->path(), root, relEc).generic_string();
+                std::string base = it->path().filename().string();
+                if (vmGlobMatch(pattern, base) || (!relEc && vmGlobMatch(pattern, rel))) {
+                    out.push_back(VMValue(it->path().generic_string()));
+                }
+            }
+            return VMValue(out);
+        }
+        if (name == "fs.temp_file") {
+            std::string prefix = args.empty() ? "rqio_" : toString(args[0]);
+            std::string suffix = args.size() > 1 ? toString(args[1]) : ".tmp";
+            uint8_t rnd[8] = {};
+            fillCsprngBytes(rnd, sizeof(rnd));
+            std::string hex = RayQuiroHash::hexEncode(std::string(reinterpret_cast<const char*>(rnd), sizeof(rnd)));
+            std::filesystem::path p = std::filesystem::temp_directory_path() / (prefix + hex + suffix);
+            std::ofstream f(p, std::ios::binary | std::ios::app);
+            if (!f) throw std::runtime_error("fs.temp_file failed to create: " + p.string());
+            return VMValue(p.string());
+        }
+        if (name == "fs.chmod") {
+            if (args.size() < 2) return VMValue(false);
+            std::filesystem::path p(toString(args[0]));
+            unsigned int mode = static_cast<unsigned int>(toNumber(args[1]));
+            std::error_code ec;
+            std::filesystem::permissions(p, static_cast<std::filesystem::perms>(mode), std::filesystem::perm_options::replace, ec);
+            return VMValue(!ec);
+        }
+        if (name == "url.encode") {
+            if (args.empty()) return VMValue(std::string(""));
+            return VMValue(vmUrlEncode(toString(args[0])));
+        }
+        if (name == "url.decode") {
+            if (args.empty()) return VMValue(std::string(""));
+            return VMValue(vmUrlDecode(toString(args[0])));
+        }
+        if (name == "url.parse") {
+            if (args.empty()) return VMValue(VMValue::Object{});
+            return VMValue(vmUrlParse(toString(args[0])));
         }
         if (name == "fs.mkdir") {
             if (args.empty()) return VMValue(false);
@@ -3127,7 +3801,18 @@ public:
             std::exit(code);
         }
         if (name == "process.exe_dir") {
-            return VMValue(std::filesystem::current_path().string());
+            return VMValue(vmExeDir().string());
+        }
+        if (name == "process.exec") {
+            if (args.empty()) throw std::runtime_error("process.exec requires a command");
+            std::string cmd = toString(args[0]);
+            std::vector<std::string> argv;
+            if (args.size() > 1 && std::holds_alternative<VMValue::Array>(args[1].data)) {
+                for (const auto& item : std::get<VMValue::Array>(args[1].data)) {
+                    argv.push_back(toString(item));
+                }
+            }
+            return vmProcessExec(cmd, argv);
         }
 
         if (name == "random.float") {
@@ -3138,23 +3823,20 @@ public:
                 maxVal = toNumber(args[1]);
             }
             if (maxVal < minVal) std::swap(minVal, maxVal);
-            static std::mt19937 rng(static_cast<unsigned int>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
             std::uniform_real_distribution<double> dist(minVal, maxVal);
-            return VMValue(dist(rng));
+            return VMValue(dist(vmRng()));
         }
         if (name == "random.choice") {
             if (args.empty() || !std::holds_alternative<VMValue::Array>(args[0].data)) return VMValue();
             const auto& arr = std::get<VMValue::Array>(args[0].data);
             if (arr.empty()) return VMValue();
-            static std::mt19937 rng(static_cast<unsigned int>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
             std::uniform_int_distribution<size_t> dist(0, arr.size() - 1);
-            return arr[dist(rng)];
+            return arr[dist(vmRng())];
         }
         if (name == "random.shuffle") {
             if (args.empty() || !std::holds_alternative<VMValue::Array>(args[0].data)) return VMValue(VMValue::Array{});
             VMValue::Array arr = std::get<VMValue::Array>(args[0].data);
-            static std::mt19937 rng(static_cast<unsigned int>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
-            std::shuffle(arr.begin(), arr.end(), rng);
+            std::shuffle(arr.begin(), arr.end(), vmRng());
             return VMValue(arr);
         }
         if (name == "random.range") {
@@ -3172,65 +3854,97 @@ public:
             if (step <= 0) step = 1;
             if (start >= stop) return VMValue(static_cast<double>(start));
             int count = (stop - start + step - 1) / step;
-            static std::mt19937 rng(static_cast<unsigned int>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
             std::uniform_int_distribution<int> dist(0, count - 1);
-            return VMValue(static_cast<double>(start + dist(rng) * step));
+            return VMValue(static_cast<double>(start + dist(vmRng()) * step));
         }
         if (name == "random.bool" || name == "random.boolean") {
             double prob = args.empty() ? 0.5 : toNumber(args[0]);
-            static std::mt19937 rng(static_cast<unsigned int>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
             std::bernoulli_distribution dist(std::clamp(prob, 0.0, 1.0));
-            return VMValue(dist(rng));
+            return VMValue(dist(vmRng()));
         }
         if (name == "random.seed") {
             unsigned int s = args.empty() ? 0 : static_cast<unsigned int>(toNumber(args[0]));
-            static std::mt19937 rng(static_cast<unsigned int>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
-            rng.seed(s);
+            vmRng().seed(s);
             return VMValue();
         }
 
-        if (name == "net.tcp_connect") {
-            if (args.size() < 2) return VMValue(0.0);
-            std::string host = toString(args[0]);
-            int port = static_cast<int>(toNumber(args[1]));
-#ifdef _WIN32
-            WSADATA wsaData;
-            WSAStartup(MAKEWORD(2, 2), &wsaData);
-#endif
+        if (name == "net.tcp_listen") {
+            if (args.empty()) throw std::runtime_error("net.tcp_listen requires a port");
+            int port = static_cast<int>(toNumber(args[0]));
+            std::string host = args.size() > 1 ? toString(args[1]) : "127.0.0.1";
+            vmEnsureWsa();
             SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             if (sock == INVALID_SOCKET) return VMValue(0.0);
-            sockaddr_in address = {};
+            int opt = 1;
+            setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+            sockaddr_in address{};
             address.sin_family = AF_INET;
-            if (host == "localhost") address.sin_addr.s_addr = htonl(0x7F000001u);
-            else if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
+            if (host == "localhost") {
+                address.sin_addr.s_addr = htonl(0x7F000001u);
+            } else if (host == "0.0.0.0" || host.empty()) {
+                address.sin_addr.s_addr = htonl(INADDR_ANY);
+            } else if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
                 closesocket(sock);
                 return VMValue(0.0);
             }
             address.sin_port = htons(static_cast<u_short>(port));
-            if (connect(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
+            if (bind(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
+                listen(sock, 16) == SOCKET_ERROR) {
                 closesocket(sock);
                 return VMValue(0.0);
             }
-            static std::unordered_map<int, SOCKET> vmSockets;
-            static int nextHandle = 1;
-            int handle = nextHandle++;
-            vmSockets[handle] = sock;
-            return VMValue(static_cast<double>(handle));
+            return VMValue(static_cast<double>(vmRegisterSocket(sock)));
+        }
+        if (name == "net.tcp_accept") {
+            if (args.empty()) return VMValue(0.0);
+            int handle = static_cast<int>(toNumber(args[0]));
+            SOCKET serverSock = vmLookupSocket(handle);
+            if (serverSock == INVALID_SOCKET) return VMValue(0.0);
+            int timeoutMs = args.size() > 1 ? static_cast<int>(toNumber(args[1])) : 0;
+            if (timeoutMs > 0) {
+                fd_set readSet;
+                FD_ZERO(&readSet);
+                FD_SET(serverSock, &readSet);
+                struct timeval tv{};
+                tv.tv_sec = timeoutMs / 1000;
+                tv.tv_usec = (timeoutMs % 1000) * 1000;
+                int ready = select(static_cast<int>(serverSock) + 1, &readSet, nullptr, nullptr, &tv);
+                if (ready <= 0) return VMValue(0.0);
+            }
+            sockaddr_in clientAddr{};
+            socklen_t clientLen = sizeof(clientAddr);
+            SOCKET clientSock = accept(serverSock, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+            if (clientSock == INVALID_SOCKET) return VMValue(0.0);
+            return VMValue(static_cast<double>(vmRegisterSocket(clientSock)));
+        }
+        if (name == "net.tcp_connect") {
+            if (args.size() < 2) return VMValue(0.0);
+            std::string host = toString(args[0]);
+            int port = static_cast<int>(toNumber(args[1]));
+            int timeoutMs = args.size() > 2 ? static_cast<int>(toNumber(args[2])) : 10000;
+            SOCKET sock = vmConnectTcp(host, port, timeoutMs);
+            if (sock == INVALID_SOCKET) return VMValue(0.0);
+            return VMValue(static_cast<double>(vmRegisterSocket(sock)));
         }
         if (name == "net.tcp_send") {
             if (args.size() < 2) return VMValue(false);
             int handle = static_cast<int>(toNumber(args[0]));
-            SOCKET sock = static_cast<SOCKET>(handle);
-            if (sock == INVALID_SOCKET) return VMValue(false);
+            SOCKET sock = vmLookupSocket(handle);
+            if (sock == INVALID_SOCKET) throw std::runtime_error("Invalid TCP socket handle: " + std::to_string(handle));
             std::string text = toString(args[1]);
-            int sent = send(sock, text.c_str(), static_cast<int>(text.size()), 0);
-            return VMValue(sent != SOCKET_ERROR);
+            size_t totalSent = 0;
+            while (totalSent < text.size()) {
+                int sent = send(sock, text.data() + totalSent, static_cast<int>(text.size() - totalSent), 0);
+                if (sent <= 0) return VMValue(false);
+                totalSent += static_cast<size_t>(sent);
+            }
+            return VMValue(true);
         }
         if (name == "net.tcp_recv") {
             if (args.empty()) return VMValue("");
             int handle = static_cast<int>(toNumber(args[0]));
-            SOCKET sock = static_cast<SOCKET>(handle);
-            if (sock == INVALID_SOCKET) return VMValue("");
+            SOCKET sock = vmLookupSocket(handle);
+            if (sock == INVALID_SOCKET) throw std::runtime_error("Invalid TCP socket handle: " + std::to_string(handle));
             int maxBytes = args.size() > 1 ? std::max(1, static_cast<int>(toNumber(args[1]))) : 65536;
             std::string result(static_cast<size_t>(maxBytes), '\0');
             int received = recv(sock, result.data(), maxBytes, 0);
@@ -3241,81 +3955,42 @@ public:
         if (name == "net.tcp_close") {
             if (args.empty()) return VMValue(false);
             int handle = static_cast<int>(toNumber(args[0]));
-            SOCKET sock = static_cast<SOCKET>(handle);
-            closesocket(sock);
-            return VMValue(true);
+            return VMValue(vmCloseSocket(handle));
         }
 
-        if (name == "http.get" || name == "http.post") {
-            if (args.empty()) return VMValue(VMValue::Object{});
+        if (name == "http.request") {
+            if (args.size() < 2) throw std::runtime_error("http.request requires method and url");
+            std::string method = toString(args[0]);
+            std::string url = toString(args[1]);
+            VMValue::Object headers;
+            if (args.size() > 2 && std::holds_alternative<VMValue::Object>(args[2].data)) {
+                headers = std::get<VMValue::Object>(args[2].data);
+            }
+            std::string body = args.size() > 3 ? toString(args[3]) : "";
+            int timeoutMs = args.size() > 4 ? static_cast<int>(toNumber(args[4])) : 15000;
+            return vmHttpRequest(method, url, headers, body, timeoutMs);
+        }
+        if (name == "http.get" || name == "http.delete") {
+            if (args.empty()) throw std::runtime_error(name + " requires a url");
             std::string url = toString(args[0]);
-            std::string method = (name == "http.post") ? "POST" : "GET";
-            std::string body = (args.size() > 1) ? toString(args[1]) : "";
-            std::string scheme = "http://";
-            if (url.rfind(scheme, 0) != 0) return VMValue(VMValue::Object{});
-            std::string rem = url.substr(scheme.size());
-            size_t slash = rem.find('/');
-            std::string hostPort = slash == std::string::npos ? rem : rem.substr(0, slash);
-            std::string path = slash == std::string::npos ? "/" : rem.substr(slash);
-            size_t colon = hostPort.find(':');
-            std::string host = colon == std::string::npos ? hostPort : hostPort.substr(0, colon);
-            int port = colon == std::string::npos ? 80 : std::atoi(hostPort.substr(colon + 1).c_str());
-            if (host.empty() || port <= 0) return VMValue(VMValue::Object{});
-
-#ifdef _WIN32
-            WSADATA wsaData;
-            WSAStartup(MAKEWORD(2, 2), &wsaData);
-#endif
-            SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            if (sock == INVALID_SOCKET) return VMValue(VMValue::Object{});
-            sockaddr_in address = {};
-            address.sin_family = AF_INET;
-            if (host == "localhost") address.sin_addr.s_addr = htonl(0x7F000001u);
-            else if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
-                closesocket(sock);
-                return VMValue(VMValue::Object{});
+            VMValue::Object headers;
+            if (args.size() > 1 && std::holds_alternative<VMValue::Object>(args[1].data)) {
+                headers = std::get<VMValue::Object>(args[1].data);
             }
-            address.sin_port = htons(static_cast<u_short>(port));
-            if (connect(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
-                closesocket(sock);
-                return VMValue(VMValue::Object{});
+            int timeoutMs = args.size() > 2 ? static_cast<int>(toNumber(args[2])) : 15000;
+            return vmHttpRequest(name == "http.delete" ? "DELETE" : "GET", url, headers, "", timeoutMs);
+        }
+        if (name == "http.post" || name == "http.put" || name == "http.patch") {
+            if (args.empty()) throw std::runtime_error(name + " requires a url");
+            std::string method = name == "http.put" ? "PUT" : (name == "http.patch" ? "PATCH" : "POST");
+            std::string url = toString(args[0]);
+            std::string body = args.size() > 1 ? toString(args[1]) : "";
+            VMValue::Object headers;
+            if (args.size() > 2 && std::holds_alternative<VMValue::Object>(args[2].data)) {
+                headers = std::get<VMValue::Object>(args[2].data);
             }
-
-            std::ostringstream req;
-            req << method << " " << path << " HTTP/1.1\r\n";
-            req << "Host: " << host << "\r\n";
-            req << "Connection: close\r\n";
-            if (method == "POST") {
-                req << "Content-Type: text/plain; charset=utf-8\r\n";
-                req << "Content-Length: " << body.size() << "\r\n";
-            }
-            req << "\r\n";
-            if (method == "POST") req << body;
-            std::string payload = req.str();
-            if (send(sock, payload.c_str(), static_cast<int>(payload.size()), 0) == SOCKET_ERROR) {
-                closesocket(sock);
-                return VMValue(VMValue::Object{});
-            }
-            std::string response;
-            char buffer[4096];
-            while (true) {
-                int received = recv(sock, buffer, sizeof(buffer), 0);
-                if (received <= 0) break;
-                response.append(buffer, buffer + received);
-            }
-            closesocket(sock);
-
-            std::istringstream respStream(response);
-            std::string httpVer;
-            int statusCode = 0;
-            respStream >> httpVer >> statusCode;
-            size_t hEnd = response.find("\r\n\r\n");
-            std::string respBody = (hEnd != std::string::npos) ? response.substr(hEnd + 4) : "";
-
-            VMValue::Object res;
-            res["status"] = VMValue(static_cast<double>(statusCode));
-            res["body"] = VMValue(respBody);
-            return VMValue(res);
+            int timeoutMs = args.size() > 3 ? static_cast<int>(toNumber(args[3])) : 15000;
+            return vmHttpRequest(method, url, headers, body, timeoutMs);
         }
 
 #ifndef RQIO_LITE

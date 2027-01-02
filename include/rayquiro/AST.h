@@ -127,6 +127,7 @@ struct TernaryExpr : public Expr {
 struct Stmt {
     virtual ~Stmt() = default;
     int line = 0;
+    int col = 0;
 };
 
 struct ImportStmt : public Stmt {
@@ -158,11 +159,15 @@ struct SpawnStmt : public Stmt {
 
 struct ArrayDestructureStmt : public Stmt {
     std::vector<std::string> names;
+    bool isLet = false;
+    bool isConst = false;
     std::unique_ptr<Expr> init;
 };
 
 struct ObjectDestructureStmt : public Stmt {
     std::vector<std::pair<std::string,std::string>> bindings;
+    bool isLet = false;
+    bool isConst = false;
     std::unique_ptr<Expr> init;
 };
 
@@ -179,6 +184,7 @@ struct IfStmt : public Stmt {
 struct WhileStmt : public Stmt {
     std::unique_ptr<Expr> condition;
     std::unique_ptr<Stmt> body;
+    std::unique_ptr<Stmt> increment;
 };
 
 struct ForInStmt : public Stmt {

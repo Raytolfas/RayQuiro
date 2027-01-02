@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.7] - 2027.01.01
+- Added centralized version and ABI header `include/rayquiro/Version.h` (`1.7`, `1.7.0`, `RQIO_MODULE_ABI_VERSION = 1`).
+- Added `rqm_abi_version()` export to standalone modules (`web`, `app`, `ui`, `engine`) and ABI version validation on load in `VM` and `Interpreter`.
+- Added shared `include/rayquiro/Hash.h` (SHA-256, hex encode/decode, constant-time compare) used by both `VM` and `CliServices`.
+- Fixed `net.tcp_send`, `net.tcp_recv`, and `net.tcp_close` handle lookup via mutex-guarded socket registry and added `net.tcp_listen` and `net.tcp_accept`.
+- Upgraded `http.*` client with DNS resolution (`getaddrinfo`), timeouts, redirects, response headers, chunked decoding, `http.put`, `http.patch`, `http.delete`, `http.request`, and explicit errors for unsupported `https://` URLs.
+- Fixed `process.exe_dir` to return the executable directory and added shell-free `process.exec(cmd, args)`.
+- Fixed `random.seed` by unifying all `random.*` builtins onto a single `thread_local` engine.
+- Switched `crypto.random_bytes` and `crypto.uuid` to OS CSPRNG (`BCryptGenRandom`, `getrandom`/`/dev/urandom`, `arc4random_buf`), fixed `crypto.hmac_sha256` for keys over 64 bytes, and added `crypto.hex_encode`, `crypto.hex_decode`, and `crypto.constant_time_eq`.
+- Added `fs.walk`, `fs.glob`, `fs.temp_file`, `fs.chmod`, `url.encode`, `url.decode`, and `url.parse` to the VM stdlib.
+- Added bytecode line tables and function-frame stack traces on uncaught VM errors; bumped `BytecodePackage` to `v2` (with `v1` read compatibility), serialized `localCount`/`isVariadic`/`lines`, and enforced payload/element size limits.
+- Hardened `CliServices`: POSIX single-quote escaping, `curl -fSL`, optional SHA-256 verification on `self-update` and module installs, strict module filename validation, and `RQIO_LITE`-aware update manifest keys (`windows_lite_url` / `linux_lite_url` / `macos_lite_url`).
+- Added `rqio module install|list|remove`, `rqio fmt --check`, `rqio test --filter` / `--json`, and removed duplicate CLI parsing branches; updated `rqio help`.
+- Rewrote `Formatter` to be idempotent and aware of comments and multiline strings; fixed `Lexer` unterminated block comments/templates/escapes, `f"..."` escapes and nested quotes, and added hex/bin/oct/scientific/`_` numeric literals.
+- Fixed `Parser` C-style `for` `continue` behavior via `WhileStmt::increment` (plus `ForInStmt` `continue` in `BytecodeCompiler`), preserved `const`/`let` on destructuring, disallowed uninitialized `const`, allowed trailing commas in calls/arrays, and fixed `parseTemplateLiteral` and `handleEmbed` diagnostics.
+- Expanded `TypeChecker` to check `ExportStmt`, destructuring, `const` immutability, call arity, bitwise ops, lambdas, ternaries, arrays/objects/indices, and real column positions.
+- Fixed `Arena` thread safety and power-of-two alignment check; hardened `WasmSandbox` bounds/LEB128/opcode checks and removed the silent argument-sum fallback.
+- Fixed `FFIGenerator` to emit valid RayQuiro syntax (`export fn`, `ffi.call`), handle comments/directives/multiline signatures, and map unsigned/pointer C types.
+- Bound `DAPServer` to `127.0.0.1` and normalized breakpoint paths; added Unix `termios` editing, persistent history, and `.help`/`.clear`/`.load` commands to `Repl`; added `textDocument/formatting`, `textDocument/documentSymbol`, and `textDocument/definition` to `LSPServer`.
+- Cached Raylib object files across builds in `build.ps1` and `build.sh`, updated `.gitignore`, and enabled `push`/`pull_request` triggers plus `rqio-lite test` in `ci.yml`.
+- Added `tests/07_rayquiro_1_7.rq`.
+
 ## [1.6] - 2026.12.24
 - Added `rqio-lite` build variant (`-DRQIO_LITE`) without bundled modules or `raylib` (3.63 MB vs 6.04 MB on Windows).
 - Added standalone dynamic native modules (`web`, `app`, `ui`, `engine`) built as `.dll` / `.so` / `.dylib` with C ABI exports (`rqm_invoke`, `rqm_free`).

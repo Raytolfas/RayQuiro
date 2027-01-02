@@ -13,6 +13,7 @@
 #include "Interpreter.h"
 #include "BytecodeCompiler.h"
 #include "VM.h"
+#include "Version.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -22,7 +23,7 @@
 #endif
 
 namespace {
-constexpr const char* kRqioCoreVersion = "1.6.0";
+constexpr const char* kRqioCoreVersion = RQIO_VERSION_FULL;
 
 std::string make_error_message(const std::exception& error) {
     return std::string("[RayQuiroCore] ") + error.what();

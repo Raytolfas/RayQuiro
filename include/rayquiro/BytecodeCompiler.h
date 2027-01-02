@@ -67,7 +67,9 @@ private:
           builtinSymbolAliases_(symbolAliases) {}
 
     std::vector<std::vector<int>> breakStack_;
+    std::vector<std::vector<int>> continueStack_;
     std::vector<int>              loopStartStack_;
+    int                           currentLine_ = 0;
 
     BytecodeProgram compileProgram(const ProgramNode& program) {
         BytecodeProgram output;
@@ -170,7 +172,7 @@ private:
             for (const auto& s : bs->statements) if (!supportsStmt(s.get())) return false;
             return true;
         }
-        if (auto ws = dynamic_cast<WhileStmt*>(stmt)) return supportsExpr(ws->condition.get()) && supportsStmt(ws->body.get());
+        if (auto ws = dynamic_cast<WhileStmt*>(stmt)) return supportsExpr(ws->condition.get()) && supportsStmt(ws->body.get()) && supportsStmt(ws->increment.get());
         if (auto fis = dynamic_cast<ForInStmt*>(stmt)) return supportsExpr(fis->iterable.get()) && supportsStmt(fis->body.get());
         if (auto is = dynamic_cast<IfStmt*>(stmt)) return supportsExpr(is->condition.get()) && supportsStmt(is->thenBranch.get()) && supportsStmt(is->elseBranch.get());
         if (auto rs = dynamic_cast<ReturnStmt*>(stmt)) {
@@ -421,18 +423,35 @@ private:
             name == "process.pid" ||
             name == "process.exit" ||
             name == "process.exe_dir" ||
+            name == "process.exec" ||
+            name == "fs.walk" ||
+            name == "fs.glob" ||
+            name == "fs.temp_file" ||
+            name == "fs.chmod" ||
+            name == "url.encode" ||
+            name == "url.decode" ||
+            name == "url.parse" ||
             name == "net.tcp_connect" ||
             name == "net.tcp_send" ||
             name == "net.tcp_recv" ||
             name == "net.tcp_close" ||
+            name == "net.tcp_listen" ||
+            name == "net.tcp_accept" ||
             name == "http.get" ||
             name == "http.post" ||
+            name == "http.put" ||
+            name == "http.patch" ||
+            name == "http.delete" ||
+            name == "http.request" ||
             name == "hash.sha256" ||
             name == "crypto.sha256" ||
             name == "crypto.md5" ||
             name == "crypto.sha1" ||
             name == "crypto.base64_encode" ||
             name == "crypto.base64_decode" ||
+            name == "crypto.hex_encode" ||
+            name == "crypto.hex_decode" ||
+            name == "crypto.constant_time_eq" ||
             name == "crypto.uuid" ||
             name == "crypto.random_bytes" ||
             name == "crypto.hmac_sha256" ||
@@ -512,7 +531,10 @@ private:
             name == "channel" ||
             name == "buffer" ||
             name == "ffi" ||
-            name == "struct";
+            name == "struct" ||
+            name == "url" ||
+            name == "net" ||
+            name == "http";
     }
 
     static bool usesUnsupportedFrameworkBuiltin(const std::string& name) {
@@ -546,6 +568,15 @@ private:
 
     void compileStmt(Stmt* stmt, BytecodeFunction& function, LocalScope& scope, bool topLevel) {
         if (!stmt) return;
+        const int savedLine = currentLine_;
+        if (stmt->line > 0) {
+            currentLine_ = stmt->line;
+        }
+        struct LineRestorer {
+            int& target;
+            int value;
+            ~LineRestorer() { target = value; }
+        } restorer{currentLine_, savedLine};
 
         if (auto varStmt = dynamic_cast<VarStmt*>(stmt)) {
             compileExpr(varStmt->initializer.get(), function, scope);
@@ -605,17 +636,24 @@ private:
             const int loopStart = static_cast<int>(function.code.size());
             loopStartStack_.push_back(loopStart);
             breakStack_.push_back({});
+            continueStack_.push_back({});
 
             compileExpr(whileStmt->condition.get(), function, scope);
             const int exitJump = emitPlaceholder(function, OpCode::JumpIfFalse);
             emit(function, OpCode::Pop);
             compileStmt(whileStmt->body.get(), function, scope, false);
+            const int continueTarget = static_cast<int>(function.code.size());
+            for (int idx : continueStack_.back()) patchJump(function, idx, continueTarget);
+            if (whileStmt->increment) {
+                compileStmt(whileStmt->increment.get(), function, scope, false);
+            }
             emit(function, OpCode::Loop, loopStart);
             patchJump(function, exitJump, static_cast<int>(function.code.size()));
             emit(function, OpCode::Pop);
 
             int afterLoop = static_cast<int>(function.code.size());
             for (int idx : breakStack_.back()) patchJump(function, idx, afterLoop);
+            continueStack_.pop_back();
             breakStack_.pop_back();
             loopStartStack_.pop_back();
             return;
@@ -650,7 +688,6 @@ private:
                 deferScopes_.back().push_back(deferStmt->statement.get());
             }
             return;
-            return;
         }
 
         if (dynamic_cast<BreakStmt*>(stmt) != nullptr) {
@@ -661,9 +698,13 @@ private:
         }
 
         if (dynamic_cast<ContinueStmt*>(stmt) != nullptr) {
-
-            int target = loopStartStack_.empty() ? 0 : loopStartStack_.back();
-            emit(function, OpCode::Loop, target);
+            if (!continueStack_.empty()) {
+                int idx = emitPlaceholder(function, OpCode::Jump);
+                continueStack_.back().push_back(idx);
+            } else {
+                int target = loopStartStack_.empty() ? 0 : loopStartStack_.back();
+                emit(function, OpCode::Loop, target);
+            }
             return;
         }
 
@@ -690,6 +731,7 @@ private:
             const int loopStart = static_cast<int>(function.code.size());
             loopStartStack_.push_back(loopStart);
             breakStack_.push_back({});
+            continueStack_.push_back({});
 
             emit(function, OpCode::GetLocal, idxSlot);
             emit(function, OpCode::GetLocal, collSlot);
@@ -716,6 +758,9 @@ private:
 
             compileStmt(forIn->body.get(), function, scope, false);
 
+            const int continueTarget = static_cast<int>(function.code.size());
+            for (int idx : continueStack_.back()) patchJump(function, idx, continueTarget);
+
             emit(function, OpCode::GetLocal, idxSlot);
             emit(function, OpCode::Constant, addConstant(function, VMValue(1.0)));
             emit(function, OpCode::Add);
@@ -728,6 +773,7 @@ private:
 
             int afterLoop = static_cast<int>(function.code.size());
             for (int idx : breakStack_.back()) patchJump(function, idx, afterLoop);
+            continueStack_.pop_back();
             breakStack_.pop_back();
             loopStartStack_.pop_back();
             return;
@@ -1369,12 +1415,14 @@ private:
         return static_cast<int>(function.constants.size() - 1);
     }
 
-    static void emit(BytecodeFunction& function, OpCode op, int a = 0, int b = 0) {
+    void emit(BytecodeFunction& function, OpCode op, int a = 0, int b = 0) const {
         function.code.push_back(Instruction{op, a, b});
+        function.lines.push_back(currentLine_);
     }
 
-    static int emitPlaceholder(BytecodeFunction& function, OpCode op) {
+    int emitPlaceholder(BytecodeFunction& function, OpCode op) const {
         function.code.push_back(Instruction{op, -1, 0});
+        function.lines.push_back(currentLine_);
         return static_cast<int>(function.code.size() - 1);
     }
 

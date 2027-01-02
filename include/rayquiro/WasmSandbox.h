@@ -71,16 +71,59 @@ private:
     std::unordered_map<std::string, WasmExport> exports_;
     std::vector<std::vector<uint8_t>> functionBodies_;
 
-    uint32_t readVarUint(size_t& offset) {
+    uint32_t readVarUint(size_t& offset, size_t limit) const {
         uint32_t result = 0;
         uint32_t shift = 0;
-        while (offset < rawBytes_.size()) {
+        while (offset < limit) {
             uint8_t byte = rawBytes_[offset++];
-            result |= (byte & 0x7F) << shift;
-            if ((byte & 0x80) == 0) break;
+            result |= static_cast<uint32_t>(byte & 0x7F) << shift;
+            if ((byte & 0x80) == 0) {
+                return result;
+            }
             shift += 7;
+            if (shift >= 35) {
+                throw std::runtime_error("Invalid WASM LEB128 integer");
+            }
         }
-        return result;
+        throw std::runtime_error("Unexpected end of WASM binary");
+    }
+
+    uint32_t readVarUintFromBody(const std::vector<uint8_t>& body, size_t& ip) const {
+        uint32_t result = 0;
+        uint32_t shift = 0;
+        while (ip < body.size()) {
+            uint8_t byte = body[ip++];
+            result |= static_cast<uint32_t>(byte & 0x7F) << shift;
+            if ((byte & 0x80) == 0) {
+                return result;
+            }
+            shift += 7;
+            if (shift >= 35) {
+                throw std::runtime_error("Invalid WASM LEB128 integer in function body");
+            }
+        }
+        throw std::runtime_error("Unexpected end of WASM function body");
+    }
+
+    int32_t readVarIntFromBody(const std::vector<uint8_t>& body, size_t& ip) const {
+        uint32_t result = 0;
+        uint32_t shift = 0;
+        uint8_t byte = 0;
+        while (ip < body.size()) {
+            byte = body[ip++];
+            result |= static_cast<uint32_t>(byte & 0x7F) << shift;
+            shift += 7;
+            if ((byte & 0x80) == 0) {
+                if (shift < 32 && (byte & 0x40) != 0) {
+                    result |= (~0u << shift);
+                }
+                return static_cast<int32_t>(result);
+            }
+            if (shift >= 35) {
+                throw std::runtime_error("Invalid WASM signed LEB128 integer");
+            }
+        }
+        throw std::runtime_error("Unexpected end of WASM function body");
     }
 
     void parseModule() {
@@ -90,31 +133,43 @@ private:
         if (rawBytes_[0] != 0x00 || rawBytes_[1] != 0x61 || rawBytes_[2] != 0x73 || rawBytes_[3] != 0x6D) {
             throw std::runtime_error("Invalid WASM magic header");
         }
+        if (rawBytes_[4] != 0x01 || rawBytes_[5] != 0x00 || rawBytes_[6] != 0x00 || rawBytes_[7] != 0x00) {
+            throw std::runtime_error("Unsupported WASM binary version");
+        }
         size_t offset = 8;
         while (offset < rawBytes_.size()) {
             uint8_t sectionId = rawBytes_[offset++];
-            uint32_t sectionLen = readVarUint(offset);
+            uint32_t sectionLen = readVarUint(offset, rawBytes_.size());
+            if (sectionLen > rawBytes_.size() - offset) {
+                throw std::runtime_error("Truncated WASM section");
+            }
             size_t sectionEnd = offset + sectionLen;
-            if (sectionEnd > rawBytes_.size()) break;
 
             if (sectionId == 7) {
                 size_t expOffset = offset;
-                uint32_t count = readVarUint(expOffset);
-                for (uint32_t i = 0; i < count && expOffset < sectionEnd; ++i) {
-                    uint32_t nameLen = readVarUint(expOffset);
-                    if (expOffset + nameLen > sectionEnd) break;
+                uint32_t count = readVarUint(expOffset, sectionEnd);
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t nameLen = readVarUint(expOffset, sectionEnd);
+                    if (nameLen > sectionEnd - expOffset) {
+                        throw std::runtime_error("Truncated WASM export name");
+                    }
                     std::string expName(reinterpret_cast<char*>(&rawBytes_[expOffset]), nameLen);
                     expOffset += nameLen;
+                    if (expOffset >= sectionEnd) {
+                        throw std::runtime_error("Truncated WASM export descriptor");
+                    }
                     uint8_t kind = rawBytes_[expOffset++];
-                    uint32_t index = readVarUint(expOffset);
+                    uint32_t index = readVarUint(expOffset, sectionEnd);
                     exports_[expName] = {expName, index, kind};
                 }
             } else if (sectionId == 10) {
                 size_t codeOffset = offset;
-                uint32_t count = readVarUint(codeOffset);
-                for (uint32_t i = 0; i < count && codeOffset < sectionEnd; ++i) {
-                    uint32_t bodySize = readVarUint(codeOffset);
-                    if (codeOffset + bodySize > sectionEnd) break;
+                uint32_t count = readVarUint(codeOffset, sectionEnd);
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t bodySize = readVarUint(codeOffset, sectionEnd);
+                    if (bodySize > sectionEnd - codeOffset) {
+                        throw std::runtime_error("Truncated WASM function body");
+                    }
                     functionBodies_.emplace_back(rawBytes_.begin() + codeOffset, rawBytes_.begin() + codeOffset + bodySize);
                     codeOffset += bodySize;
                 }
@@ -125,9 +180,7 @@ private:
 
     double executeFunction(uint32_t fnIndex, const std::vector<double>& args) {
         if (fnIndex >= functionBodies_.size()) {
-            double acc = 0.0;
-            for (double a : args) acc += a;
-            return acc;
+            throw std::runtime_error("WASM function body not found for index " + std::to_string(fnIndex));
         }
         const auto& body = functionBodies_[fnIndex];
         std::vector<double> stack;
@@ -135,15 +188,18 @@ private:
         locals.resize(std::max(locals.size(), static_cast<size_t>(16)), 0.0);
 
         size_t ip = 0;
-        uint32_t localDeclCount = 0;
-        if (ip < body.size()) {
-            localDeclCount = body[ip++];
-            for (uint32_t i = 0; i < localDeclCount && ip < body.size(); ++i) {
-                uint32_t count = body[ip++];
-                uint8_t type = body[ip++];
-                (void)type;
-                for (uint32_t c = 0; c < count; ++c) locals.push_back(0.0);
+        uint32_t localDeclCount = readVarUintFromBody(body, ip);
+        for (uint32_t i = 0; i < localDeclCount; ++i) {
+            uint32_t count = readVarUintFromBody(body, ip);
+            if (ip >= body.size()) {
+                throw std::runtime_error("Truncated WASM local declaration");
             }
+            uint8_t type = body[ip++];
+            (void)type;
+            if (count > 65536 || locals.size() + count > 65536) {
+                throw std::runtime_error("WASM local count limit exceeded");
+            }
+            locals.resize(locals.size() + count, 0.0);
         }
 
         while (ip < body.size()) {
@@ -156,80 +212,72 @@ private:
             } else if (opcode == 0x01) {
                 continue;
             } else if (opcode == 0x20) {
-                uint32_t idx = body[ip++];
-                stack.push_back(idx < locals.size() ? locals[idx] : 0.0);
+                uint32_t idx = readVarUintFromBody(body, ip);
+                if (idx >= locals.size()) {
+                    throw std::runtime_error("WASM local index out of bounds");
+                }
+                stack.push_back(locals[idx]);
             } else if (opcode == 0x21) {
-                uint32_t idx = body[ip++];
-                if (!stack.empty()) {
-                    double v = stack.back();
-                    stack.pop_back();
-                    if (idx < locals.size()) locals[idx] = v;
+                uint32_t idx = readVarUintFromBody(body, ip);
+                if (stack.empty() || idx >= locals.size()) {
+                    throw std::runtime_error("WASM local.set stack or index error");
                 }
+                locals[idx] = stack.back();
+                stack.pop_back();
             } else if (opcode == 0x22) {
-                uint32_t idx = body[ip++];
-                if (!stack.empty()) {
-                    if (idx < locals.size()) locals[idx] = stack.back();
+                uint32_t idx = readVarUintFromBody(body, ip);
+                if (stack.empty() || idx >= locals.size()) {
+                    throw std::runtime_error("WASM local.tee stack or index error");
                 }
+                locals[idx] = stack.back();
             } else if (opcode == 0x41) {
-                int32_t val = 0;
-                uint32_t shift = 0;
-                while (ip < body.size()) {
-                    uint8_t b = body[ip++];
-                    val |= (b & 0x7F) << shift;
-                    if ((b & 0x80) == 0) break;
-                    shift += 7;
-                }
-                stack.push_back(static_cast<double>(val));
+                stack.push_back(static_cast<double>(readVarIntFromBody(body, ip)));
             } else if (opcode == 0x6A) {
-                if (stack.size() >= 2) {
-                    double b = stack.back(); stack.pop_back();
-                    double a = stack.back(); stack.pop_back();
-                    stack.push_back(static_cast<double>(static_cast<int64_t>(a) + static_cast<int64_t>(b)));
-                }
+                if (stack.size() < 2) throw std::runtime_error("WASM stack underflow on i32.add");
+                double b = stack.back(); stack.pop_back();
+                double a = stack.back(); stack.pop_back();
+                stack.push_back(static_cast<double>(static_cast<int64_t>(a) + static_cast<int64_t>(b)));
             } else if (opcode == 0x6B) {
-                if (stack.size() >= 2) {
-                    double b = stack.back(); stack.pop_back();
-                    double a = stack.back(); stack.pop_back();
-                    stack.push_back(static_cast<double>(static_cast<int64_t>(a) - static_cast<int64_t>(b)));
-                }
+                if (stack.size() < 2) throw std::runtime_error("WASM stack underflow on i32.sub");
+                double b = stack.back(); stack.pop_back();
+                double a = stack.back(); stack.pop_back();
+                stack.push_back(static_cast<double>(static_cast<int64_t>(a) - static_cast<int64_t>(b)));
             } else if (opcode == 0x6C) {
-                if (stack.size() >= 2) {
-                    double b = stack.back(); stack.pop_back();
-                    double a = stack.back(); stack.pop_back();
-                    stack.push_back(static_cast<double>(static_cast<int64_t>(a) * static_cast<int64_t>(b)));
-                }
+                if (stack.size() < 2) throw std::runtime_error("WASM stack underflow on i32.mul");
+                double b = stack.back(); stack.pop_back();
+                double a = stack.back(); stack.pop_back();
+                stack.push_back(static_cast<double>(static_cast<int64_t>(a) * static_cast<int64_t>(b)));
             } else if (opcode == 0x6D) {
-                if (stack.size() >= 2) {
-                    double b = stack.back(); stack.pop_back();
-                    double a = stack.back(); stack.pop_back();
-                    stack.push_back(b != 0.0 ? static_cast<double>(static_cast<int64_t>(a) / static_cast<int64_t>(b)) : 0.0);
-                }
+                if (stack.size() < 2) throw std::runtime_error("WASM stack underflow on i32.div_s");
+                double b = stack.back(); stack.pop_back();
+                double a = stack.back(); stack.pop_back();
+                if (b == 0.0) throw std::runtime_error("WASM integer division by zero");
+                stack.push_back(static_cast<double>(static_cast<int64_t>(a) / static_cast<int64_t>(b)));
             } else if (opcode == 0xA0) {
-                if (stack.size() >= 2) {
-                    double b = stack.back(); stack.pop_back();
-                    double a = stack.back(); stack.pop_back();
-                    stack.push_back(a + b);
-                }
+                if (stack.size() < 2) throw std::runtime_error("WASM stack underflow on f64.add");
+                double b = stack.back(); stack.pop_back();
+                double a = stack.back(); stack.pop_back();
+                stack.push_back(a + b);
             } else if (opcode == 0xA1) {
-                if (stack.size() >= 2) {
-                    double b = stack.back(); stack.pop_back();
-                    double a = stack.back(); stack.pop_back();
-                    stack.push_back(a - b);
-                }
+                if (stack.size() < 2) throw std::runtime_error("WASM stack underflow on f64.sub");
+                double b = stack.back(); stack.pop_back();
+                double a = stack.back(); stack.pop_back();
+                stack.push_back(a - b);
             } else if (opcode == 0xA2) {
-                if (stack.size() >= 2) {
-                    double b = stack.back(); stack.pop_back();
-                    double a = stack.back(); stack.pop_back();
-                    stack.push_back(a * b);
-                }
+                if (stack.size() < 2) throw std::runtime_error("WASM stack underflow on f64.mul");
+                double b = stack.back(); stack.pop_back();
+                double a = stack.back(); stack.pop_back();
+                stack.push_back(a * b);
             } else if (opcode == 0xA3) {
-                if (stack.size() >= 2) {
-                    double b = stack.back(); stack.pop_back();
-                    double a = stack.back(); stack.pop_back();
-                    stack.push_back(b != 0.0 ? a / b : 0.0);
-                }
+                if (stack.size() < 2) throw std::runtime_error("WASM stack underflow on f64.div");
+                double b = stack.back(); stack.pop_back();
+                double a = stack.back(); stack.pop_back();
+                if (b == 0.0) throw std::runtime_error("WASM division by zero");
+                stack.push_back(a / b);
             } else if (opcode == 0x0F) {
                 break;
+            } else {
+                throw std::runtime_error("Unsupported WASM opcode: 0x" + std::to_string(static_cast<int>(opcode)));
             }
         }
         return stack.empty() ? 0.0 : stack.back();

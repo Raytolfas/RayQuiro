@@ -1,0 +1,106 @@
+var hexNum = 0xFF;
+var binNum = 0b1010;
+var octNum = 0o77;
+var sepNum = 1_000_000;
+var sciNum = 1.5e2;
+assert_eq(hexNum, 255);
+assert_eq(binNum, 10);
+assert_eq(octNum, 63);
+assert_eq(sepNum, 1000000);
+assert_eq(sciNum, 150);
+
+var esc = "a\rb\0c\'d\x41\u0042";
+assert_eq(len(esc), 9);
+
+var fstr = f"val={1 + 2}\nname={"o}k"}";
+assert_true(index_of(fstr, "val=3") == 0);
+assert_true(index_of(fstr, "name=o}k") > 0);
+
+var contSum = 0;
+for (var i = 0; i < 6; i++) {
+    if (i % 2 == 0) {
+        continue;
+    }
+    contSum += i;
+}
+assert_eq(contSum, 9);
+
+var fiSum = 0;
+for x in [1, 2, 3, 4, 5,] {
+    if (x == 3) {
+        continue;
+    }
+    fiSum += x;
+}
+assert_eq(fiSum, 12);
+
+random.seed(12345);
+var r1 = random.range(0, 100000);
+var r2 = random.float(0.0, 100.0);
+var c1 = random.choice(["a", "b", "c", "d", "e"]);
+random.seed(12345);
+assert_eq(random.range(0, 100000), r1);
+assert_eq(random.float(0.0, 100.0), r2);
+assert_eq(random.choice(["a", "b", "c", "d", "e"]), c1);
+
+var rb1 = crypto.random_bytes(32);
+var rb2 = crypto.random_bytes(32);
+assert_eq(len(rb1), 64);
+assert_eq(len(rb2), 64);
+assert_ne(rb1, rb2);
+var uid = crypto.uuid();
+assert_eq(len(uid), 36);
+assert_eq(crypto.hex_decode(crypto.hex_encode("RayQuiro 1.7")), "RayQuiro 1.7");
+assert_true(crypto.constant_time_eq("abc123", "abc123"));
+assert_false(crypto.constant_time_eq("abc123", "abc124"));
+var longKey = "01234567890123456789012345678901234567890123456789012345678901234567890123456789";
+var h1 = crypto.hmac_sha256("hello", longKey);
+assert_eq(len(h1), 64);
+assert_eq(h1, "15517b248742eab52256af7e55f0e5cc8c0ca3aec330600a10bca52c4a5e8a04");
+
+var enc = url.encode("hello world&x=1/2");
+assert_eq(url.decode(enc), "hello world&x=1/2");
+var parsed = url.parse("http://example.com:8080/api/v1?a=1#top");
+assert_eq(parsed["scheme"], "http");
+assert_eq(parsed["host"], "example.com");
+assert_eq(parsed["port"], 8080);
+assert_eq(parsed["path"], "/api/v1");
+assert_eq(parsed["query"], "a=1");
+assert_eq(parsed["fragment"], "top");
+
+var tmpPath = fs.temp_file("rq17_", ".txt");
+fs.write(tmpPath, "temp-data");
+assert_eq(fs.read(tmpPath), "temp-data");
+assert_true(fs.is_file(tmpPath));
+fs.remove(tmpPath);
+
+var walked = fs.walk("tests");
+assert_true(len(walked) >= 7);
+var matched = fs.glob("07_*.rq", "tests");
+assert_true(len(matched) >= 1);
+
+var exeDir = process.exe_dir();
+assert_true(len(exeDir) > 0);
+
+var srv = net.tcp_listen(48731, "127.0.0.1");
+assert_true(srv > 0);
+var cli = net.tcp_connect("127.0.0.1", 48731, 2000);
+assert_true(cli > 0);
+var acc = net.tcp_accept(srv, 2000);
+assert_true(acc > 0);
+assert_true(net.tcp_send(cli, "ping17"));
+var got = net.tcp_recv(acc, 64);
+assert_eq(got, "ping17");
+assert_true(net.tcp_send(acc, "pong17"));
+assert_eq(net.tcp_recv(cli, 64), "pong17");
+assert_true(net.tcp_close(acc));
+assert_true(net.tcp_close(cli));
+assert_true(net.tcp_close(srv));
+
+var httpsErr = "";
+try {
+    http.get("https://example.com");
+} catch (e) {
+    httpsErr = e;
+}
+assert_true(len(httpsErr) > 0);

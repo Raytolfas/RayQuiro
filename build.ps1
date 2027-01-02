@@ -75,7 +75,8 @@ if (-not $glslc) {
 $supportsLto = $false
 
 
-$raylibObjectRoot = Join-Path ".cache" ("rqio-raylib-" + [DateTime]::UtcNow.ToString("yyyyMMddHHmmssfff"))
+$compilerTag = [System.IO.Path]::GetFileNameWithoutExtension($cCompiler)
+$raylibObjectRoot = Join-Path ".cache" ("raylib-5.5-" + $compilerTag + "-" + $platformName)
 New-Item -ItemType Directory -Force -Path $raylibObjectRoot | Out-Null
 
 if ($glslc) {
@@ -206,6 +207,9 @@ if ($supportsLto) {
 foreach ($source in $raylibSources) {
     $object = Join-Path $raylibObjectRoot (([System.IO.Path]::GetFileNameWithoutExtension($source)) + ".o")
     $raylibObjects += $object
+    if ((Test-Path $object) -and ((Get-Item $object).LastWriteTimeUtc -ge (Get-Item $source).LastWriteTimeUtc)) {
+        continue
+    }
 
     & $cCompiler @raylibCFlags "-c" $source "-o" $object
     if ($LASTEXITCODE -ne 0) {
@@ -354,12 +358,8 @@ foreach ($mod in $moduleDefs) {
     Write-Host "Built $modOut"
 }
 
-Remove-Item -Recurse -Force $raylibObjectRoot -ErrorAction SilentlyContinue
 if ($resourceObject) {
     Remove-Item -Force $resourceObject -ErrorAction SilentlyContinue
-}
-if ((Test-Path ".cache") -and ((Get-ChildItem ".cache" -Force | Measure-Object).Count -eq 0)) {
-    Remove-Item -Force ".cache" -ErrorAction SilentlyContinue
 }
 
 Write-Host "Built $coreOutput"

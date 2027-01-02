@@ -49,9 +49,10 @@
 #define DrawTextEx Win32DrawTextEx
 #define LoadImage Win32LoadImage
 #define PlaySound Win32PlaySound
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winreg.h>
-extern "C" int connect(SOCKET s, const struct sockaddr* name, int namelen);
 #undef Rectangle
 #undef CloseWindow
 #undef ShowCursor
@@ -1435,7 +1436,7 @@ private:
                 supportsStmt(ifStmt->elseBranch.get());
         }
         if (auto whileStmt = dynamic_cast<WhileStmt*>(stmt)) {
-            return supportsExpr(whileStmt->condition.get()) && supportsStmt(whileStmt->body.get());
+            return supportsExpr(whileStmt->condition.get()) && supportsStmt(whileStmt->body.get()) && supportsStmt(whileStmt->increment.get());
         }
         if (auto functionStmt = dynamic_cast<FunctionStmt*>(stmt)) return supportsStmt(functionStmt->body.get());
         if (auto returnStmt = dynamic_cast<ReturnStmt*>(stmt)) {
@@ -1820,10 +1821,12 @@ private:
                 try {
                     execute(whileStmt->body.get(), env);
                 } catch (const ContinueSignal&) {
+                    if (whileStmt->increment) execute(whileStmt->increment.get(), env);
                     continue;
                 } catch (const BreakSignal&) {
                     break;
                 }
+                if (whileStmt->increment) execute(whileStmt->increment.get(), env);
             }
             return;
         }
@@ -4799,12 +4802,17 @@ private:
 #ifdef _WIN32
         module.invoke = reinterpret_cast<NativeModule::InvokeFn>(GetProcAddress(module.handle, "rqm_invoke"));
         module.freeMemory = reinterpret_cast<NativeModule::FreeFn>(GetProcAddress(module.handle, "rqm_free"));
+        auto abiFn = reinterpret_cast<int (*)()>(GetProcAddress(module.handle, "rqm_abi_version"));
 #else
         module.invoke = reinterpret_cast<NativeModule::InvokeFn>(dlsym(module.handle, "rqm_invoke"));
         module.freeMemory = reinterpret_cast<NativeModule::FreeFn>(dlsym(module.handle, "rqm_free"));
+        auto abiFn = reinterpret_cast<int (*)()>(dlsym(module.handle, "rqm_abi_version"));
 #endif
         if (module.invoke == nullptr || module.freeMemory == nullptr) {
             throw std::runtime_error("Native module is missing the RayQuiro ABI exports: " + loadedFrom.string());
+        }
+        if (abiFn != nullptr && abiFn() != 1) {
+            throw std::runtime_error("Native module ABI mismatch: " + loadedFrom.string());
         }
 
         nativeModules_[moduleName] = module;

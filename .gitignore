@@ -1,11 +1,15 @@
 *.generated.cpp
 *.html
 *.dll
+*.dylib
 *.exe
 *.o
 *.so
 *.spv
 rqio
+rqio-lite
+out/
+dist/
 .vscode/
 .cache/
 .agents/

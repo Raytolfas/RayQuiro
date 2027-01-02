@@ -210,6 +210,7 @@ class Generator {
         if (auto whileStmt = dynamic_cast<WhileStmt*>(stmt)) {
             scanExpr(whileStmt->condition.get());
             scanStmt(whileStmt->body.get());
+            scanStmt(whileStmt->increment.get());
             return;
         }
 
@@ -1094,9 +1095,18 @@ class Generator {
         }
 
         if (auto whileStmt = dynamic_cast<WhileStmt*>(stmt)) {
-            outStream << indent << "while (rq::truthy(" << genExpr(whileStmt->condition.get()) << ")) {\n";
-            genStmtBlockBody(outStream, whileStmt->body.get(), indent + "    ");
-            outStream << indent << "}\n";
+            if (auto incExpr = dynamic_cast<ExprStmt*>(whileStmt->increment.get())) {
+                outStream << indent << "for (; rq::truthy(" << genExpr(whileStmt->condition.get()) << "); (void)(" << genExpr(incExpr->expr.get()) << ")) {\n";
+                genStmtBlockBody(outStream, whileStmt->body.get(), indent + "    ");
+                outStream << indent << "}\n";
+            } else {
+                outStream << indent << "while (rq::truthy(" << genExpr(whileStmt->condition.get()) << ")) {\n";
+                genStmtBlockBody(outStream, whileStmt->body.get(), indent + "    ");
+                if (whileStmt->increment) {
+                    genStmt(outStream, whileStmt->increment.get(), indent + "    ");
+                }
+                outStream << indent << "}\n";
+            }
             return;
         }
 

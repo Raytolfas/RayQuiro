@@ -31,13 +31,16 @@ RAYLIB_SOURCES=(
     third_party/raylib/src/rglfw.c
 )
 
-CACHE_DIR=".cache/rqio-raylib-$(date +%Y%m%d%H%M%S)"
+CACHE_DIR=".cache/raylib-5.5-$(basename "$CC")-$OS"
 mkdir -p "$CACHE_DIR"
 RAYLIB_OBJECTS=()
 for SRC in "${RAYLIB_SOURCES[@]}"; do
     BASE=$(basename "${SRC%.c}")
     OBJ="$CACHE_DIR/$BASE.o"
     RAYLIB_OBJECTS+=("$OBJ")
+    if [ -f "$OBJ" ] && [ "$OBJ" -nt "$SRC" ]; then
+        continue
+    fi
     if [ "$OS" = Darwin ] && [ "$BASE" = "rglfw" ]; then
         $CC $RAYLIB_C_FLAGS -x objective-c -c "$SRC" -o "$OBJ"
     else

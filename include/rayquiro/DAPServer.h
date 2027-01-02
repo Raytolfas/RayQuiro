@@ -12,7 +12,11 @@
 #include <vector>
 
 #ifdef _WIN32
-
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 using socket_t = SOCKET;
 using socklen_t = int;
 static const socket_t INVALID_SOCK = INVALID_SOCKET;
@@ -117,6 +121,15 @@ private:
     void handleConfigurationDone(const json& req);
 
     void readerLoop();
+    static std::string normalizePath(std::string p) {
+        for (char& c : p) {
+            if (c == '\\') c = '/';
+#ifdef _WIN32
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+#endif
+        }
+        return p;
+    }
 };
 
 inline bool DAPServer::start() {
@@ -134,7 +147,7 @@ inline bool DAPServer::start() {
 
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port        = htons(static_cast<uint16_t>(port_));
 
     if (::bind(serverSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
@@ -184,10 +197,11 @@ inline bool DAPServer::shouldPause(const std::string& filePath, int line) {
     if (!connected_) return false;
 
     StepMode mode = stepMode_.load();
+    std::string normPath = normalizePath(filePath);
 
     {
         std::lock_guard<std::mutex> lock(bpMutex_);
-        auto it = breakpoints_.find(filePath);
+        auto it = breakpoints_.find(normPath);
         if (it != breakpoints_.end() && it->second.count(line)) {
             stepMode_ = StepMode::None;
             return true;
@@ -195,7 +209,7 @@ inline bool DAPServer::shouldPause(const std::string& filePath, int line) {
     }
 
     if (mode == StepMode::Next || mode == StepMode::StepIn) {
-        if (filePath != lastPausedPath_ || line != lastPausedLine_) {
+        if (normPath != lastPausedPath_ || line != lastPausedLine_) {
             stepMode_ = StepMode::None;
             return true;
         }
@@ -208,7 +222,7 @@ inline std::string DAPServer::waitForResume() {
 
     {
         std::lock_guard<std::mutex> flock(frameMutex_);
-        std::string path  = stackFrames_.empty() ? "" : stackFrames_.front().sourcePath;
+        std::string path  = stackFrames_.empty() ? "" : normalizePath(stackFrames_.front().sourcePath);
         int         ln    = stackFrames_.empty() ? 0  : stackFrames_.front().line;
         lastPausedPath_ = path;
         lastPausedLine_ = ln;
@@ -230,8 +244,9 @@ inline std::string DAPServer::waitForResume() {
 
 inline void DAPServer::setBreakpoints(const std::string& path, const std::vector<int>& lines) {
     std::lock_guard<std::mutex> lock(bpMutex_);
-    breakpoints_[path].clear();
-    for (int l : lines) breakpoints_[path].insert(l);
+    std::string normPath = normalizePath(path);
+    breakpoints_[normPath].clear();
+    for (int l : lines) breakpoints_[normPath].insert(l);
 }
 
 inline void DAPServer::setStackFrames(std::vector<StackFrame> frames) {

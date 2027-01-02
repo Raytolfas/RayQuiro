@@ -22,6 +22,10 @@ public:
 
     uint8_t* alloc(size_t size, size_t alignment = 8) {
         if (size == 0) return nullptr;
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+            throw std::invalid_argument("Arena alignment must be a non-zero power of two");
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
         size_t currentOffset = blocks_.back().offset;
         size_t alignedOffset = (currentOffset + (alignment - 1)) & ~(alignment - 1);
         if (alignedOffset + size > blocks_.back().data.size()) {
@@ -36,6 +40,7 @@ public:
     }
 
     void reset() {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (blocks_.size() > 1) {
             ArenaBlock first = std::move(blocks_[0]);
             first.offset = 0;
@@ -48,10 +53,12 @@ public:
     }
 
     size_t used() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         return usedBytes_;
     }
 
     size_t capacity() const {
+        std::lock_guard<std::mutex> lock(mutex_);
         size_t total = 0;
         for (const auto& b : blocks_) {
             total += b.data.size();
@@ -60,6 +67,7 @@ public:
     }
 
 private:
+    mutable std::mutex mutex_;
     size_t defaultBlockSize_;
     size_t usedBytes_ = 0;
     std::vector<ArenaBlock> blocks_;

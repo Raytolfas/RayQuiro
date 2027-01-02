@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
   workflow_dispatch:
 
 concurrency:
@@ -58,6 +62,7 @@ jobs:
         run: |
           ./rqio --version
           ./rqio test
+          ./rqio-lite test
 
       - name: Run test suite (Windows)
         if: runner.os == 'Windows'
@@ -65,3 +70,4 @@ jobs:
         run: |
           ./rqio.exe --version
           ./rqio.exe test
+          ./rqio-lite.exe test

@@ -66,11 +66,11 @@ class Parser {
         } else if (std::filesystem::exists(std::filesystem::current_path() / target)) {
             resolved = std::filesystem::current_path() / target;
         } else {
-            throw std::runtime_error("Cannot embed file '" + relPath + "': file not found");
+            throw error("Cannot embed file '" + relPath + "': file not found", previous());
         }
         std::ifstream file(resolved, std::ios::binary);
         if (!file.is_open()) {
-            throw std::runtime_error("Cannot open embedded file '" + relPath + "'");
+            throw error("Cannot open embedded file '" + relPath + "'", previous());
         }
         std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
         if (name == "@embed_str" || name == "@embed_string") {
@@ -111,6 +111,7 @@ public:
 private:
     std::unique_ptr<Stmt> parseStatement() {
         int stmtLine = peek().line;
+        int stmtCol = peek().col;
         std::unique_ptr<Stmt> node;
 
         if (match({TokenType::IMPORT}))            node = parseImport();
@@ -151,7 +152,10 @@ private:
         else if (match({TokenType::LBRACE}))    node = parseBlock();
         else                                    node = parseExprStmt();
 
-        if (node) node->line = stmtLine;
+        if (node) {
+            node->line = stmtLine;
+            node->col = stmtCol;
+        }
         return node;
     }
 
@@ -207,6 +211,8 @@ private:
 
         if (match({TokenType::LBRACKET})) {
             auto node = std::make_unique<ArrayDestructureStmt>();
+            node->isLet = isLet;
+            node->isConst = isConst;
             while (!check(TokenType::RBRACKET) && !isAtEnd()) {
                 if (check(TokenType::COMMA)) {
                     node->names.push_back("");
@@ -224,6 +230,8 @@ private:
 
         if (match({TokenType::LBRACE})) {
             auto node = std::make_unique<ObjectDestructureStmt>();
+            node->isLet = isLet;
+            node->isConst = isConst;
             while (!check(TokenType::RBRACE) && !isAtEnd()) {
                 std::string key = expect(TokenType::IDENTIFIER, "Expected key name").value;
                 std::string local = key;
@@ -253,6 +261,9 @@ private:
         if (match({TokenType::EQUALS})) {
             node->initializer = parseExpression();
         } else {
+            if (isConst) {
+                throw error("const variable '" + node->name + "' must be initialized", name);
+            }
             auto lit = std::make_unique<LiteralExpr>();
             lit->kind = LiteralExpr::Kind::Null;
             node->initializer = std::move(lit);
@@ -326,12 +337,14 @@ private:
             return node;
         }
 
+        int forLine = previous().line;
+        int forCol = previous().col;
         expect(TokenType::LPAREN, "Expected '(' after 'for'");
         std::unique_ptr<Stmt> init;
         if (match({TokenType::SEMICOLON})) {
             init = nullptr;
-        } else if (match({TokenType::VAR, TokenType::LET})) {
-            init = parseVar(previous().type == TokenType::LET);
+        } else if (match({TokenType::VAR, TokenType::LET, TokenType::CONST})) {
+            init = parseVar(previous().type == TokenType::LET, previous().type == TokenType::CONST);
         } else {
             auto expr = parseExpression();
             expect(TokenType::SEMICOLON, "Expected ';' after for initializer");
@@ -358,21 +371,23 @@ private:
         expect(TokenType::RPAREN, "Expected ')' after for clauses");
 
         auto body = parseStatement();
-        if (increment) {
-            auto block = std::make_unique<BlockStmt>();
-            block->statements.push_back(std::move(body));
-            auto incStmt = std::make_unique<ExprStmt>();
-            incStmt->expr = std::move(increment);
-            block->statements.push_back(std::move(incStmt));
-            body = std::move(block);
-        }
-
         auto loop = std::make_unique<WhileStmt>();
+        loop->line = forLine;
+        loop->col = forCol;
         loop->condition = std::move(condition);
         loop->body = std::move(body);
+        if (increment) {
+            auto incStmt = std::make_unique<ExprStmt>();
+            incStmt->line = forLine;
+            incStmt->col = forCol;
+            incStmt->expr = std::move(increment);
+            loop->increment = std::move(incStmt);
+        }
 
         if (init) {
             auto wrapper = std::make_unique<BlockStmt>();
+            wrapper->line = forLine;
+            wrapper->col = forCol;
             wrapper->statements.push_back(std::move(init));
             wrapper->statements.push_back(std::move(loop));
             return wrapper;
@@ -894,6 +909,7 @@ private:
                 std::vector<std::unique_ptr<Expr>> args;
                 if (!check(TokenType::RPAREN)) {
                     do {
+                        if (check(TokenType::RPAREN)) break;
                         args.push_back(parseExpression());
                     } while (match({TokenType::COMMA}));
                 }
@@ -957,7 +973,7 @@ private:
                 if (check(TokenType::LBRACKET)) {
                     advance();
                     oc->index = parseExpression();
-                    expect(TokenType::RBRACKET, "Expected ']' after ?[");
+                    expect(TokenType::RBRACKET, "Expected ']' after ?.[");
                 } else {
                     Token field = expect(TokenType::IDENTIFIER, "Expected field name after ?.");
                     oc->field = field.value;
@@ -1053,6 +1069,7 @@ private:
             auto arr = std::make_unique<ArrayExpr>();
             if (!check(TokenType::RBRACKET)) {
                 do {
+                    if (check(TokenType::RBRACKET)) break;
                     arr->elements.push_back(parseExpression());
                 } while (match({TokenType::COMMA}));
             }
@@ -1098,11 +1115,11 @@ private:
 
     std::unique_ptr<Expr> parseTemplateLiteral(const std::string& raw) {
         auto tmpl = std::make_unique<TemplateLiteralExpr>();
+        const Token tok = previous();
         size_t i = 0;
         while (i <= raw.size()) {
-
             size_t start = i;
-            while (i < raw.size() && !(raw[i] == '$' && i + 1 < raw.size() && raw[i+1] == '{')) {
+            while (i < raw.size() && !(raw[i] == '$' && i + 1 < raw.size() && raw[i + 1] == '{')) {
                 i++;
             }
             tmpl->parts.push_back(raw.substr(start, i - start));
@@ -1112,18 +1129,41 @@ private:
 
             size_t exprStart = i;
             int depth = 1;
+            bool inStr = false;
+            char quote = '\0';
             while (i < raw.size() && depth > 0) {
-                if (raw[i] == '{') depth++;
-                else if (raw[i] == '}') depth--;
-                if (depth > 0) i++;
-                else i++;
+                char c = raw[i];
+                if (inStr) {
+                    if (c == '\\' && i + 1 < raw.size()) {
+                        i += 2;
+                        continue;
+                    }
+                    if (c == quote) inStr = false;
+                    i++;
+                    continue;
+                }
+                if (c == '"' || c == '\'') {
+                    inStr = true;
+                    quote = c;
+                } else if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                }
+                i++;
+            }
+            if (depth != 0) {
+                throw error("Unterminated template interpolation '${'", tok);
             }
             std::string exprSrc = raw.substr(exprStart, i - exprStart - 1);
 
             Lexer innerLex(exprSrc);
             auto innerToks = innerLex.tokenize();
-            Parser innerParser(innerToks);
+            Parser innerParser(innerToks, baseDir_);
             tmpl->exprs.push_back(innerParser.parseExpression());
+            if (!innerParser.isAtEnd()) {
+                throw error("Unexpected trailing token in template interpolation", tok);
+            }
         }
         return tmpl;
     }
